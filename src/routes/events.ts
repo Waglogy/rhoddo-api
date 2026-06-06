@@ -8,7 +8,9 @@ export const eventsRouter = Router();
 // GET /events — list with optional filters
 eventsRouter.get('/', async (req, res, next) => {
   try {
-    const { category, district, q } = req.query as Record<string, string | undefined>;
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const district = typeof req.query.district === 'string' ? req.query.district : undefined;
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
 
     const where: any = { published: true };
     if (category) where.category = category;

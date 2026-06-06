@@ -1,12 +1,11 @@
 // Rhoddo event ticketing — Prisma schema
-// SQLite for Phase 2 dev. Easy swap to Postgres at deploy time.
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -213,6 +212,7 @@ model TicketTier {
   eventId   String
   event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
+  bookings  Booking[]
   tickets   Ticket[]
 }
 
@@ -240,6 +240,7 @@ model Booking {
   event       Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   tierId      String
+  tier        TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
 
   promoCodeId String?
   promoCode   PromoCode? @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)

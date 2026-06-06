@@ -7,7 +7,7 @@
   "scripts": {
     "predev": "prisma generate",
     "prebuild": "prisma generate",
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsc && node --watch dist/index.js",
     "build": "tsc",
     "start": "node dist/index.js",
     "seed": "tsx src/seed.ts",

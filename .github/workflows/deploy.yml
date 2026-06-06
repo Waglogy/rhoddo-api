@@ -1,0 +1,91 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm test
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build ARM64 image and export
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --tag rhoddo-api:latest \
+            --output type=docker,dest=rhoddo-api.tar \
+            .
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Add server to known hosts
+        run: ssh-keyscan -H ${{ secrets.SERVER_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Transfer image to Oracle server
+        run: |
+          scp rhoddo-api.tar ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:/tmp/rhoddo-api.tar
+
+      - name: Write .env file on server
+        run: |
+          ssh ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << EOF
+            mkdir -p /home/${{ secrets.SERVER_USER }}/rhoddo-api
+            cat > /home/${{ secrets.SERVER_USER }}/rhoddo-api/.env << 'ENVFILE'
+          PORT=${{ secrets.PORT }}
+          NODE_ENV=production
+          DATABASE_URL=${{ secrets.DATABASE_URL }}
+          JWT_SECRET=${{ secrets.JWT_SECRET }}
+          JWT_EXPIRES=${{ secrets.JWT_EXPIRES }}
+          CORS_ORIGIN=${{ secrets.CORS_ORIGIN }}
+          FAST2SMS_API_KEY=${{ secrets.FAST2SMS_API_KEY }}
+          FAST2SMS_SENDER_ID=${{ secrets.FAST2SMS_SENDER_ID }}
+          FAST2SMS_DLT_TEMPLATE_ID=${{ secrets.FAST2SMS_DLT_TEMPLATE_ID }}
+          GOOGLE_WEB_CLIENT_ID=${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+          GOOGLE_IOS_CLIENT_ID=${{ secrets.GOOGLE_IOS_CLIENT_ID }}
+          GOOGLE_ANDROID_CLIENT_ID=${{ secrets.GOOGLE_ANDROID_CLIENT_ID }}
+          GOOGLE_EXPO_CLIENT_ID=${{ secrets.GOOGLE_EXPO_CLIENT_ID }}
+          ENVFILE
+          EOF
+
+      - name: Deploy on Oracle ARM server
+        run: |
+          ssh ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << 'EOF'
+            docker load -i /tmp/rhoddo-api.tar
+            docker stop rhoddo-api || true
+            docker rm rhoddo-api || true
+            docker run -d \
+              --name rhoddo-api \
+              --network waglogy-net \
+              --restart unless-stopped \
+              --env-file /home/${{ secrets.SERVER_USER }}/rhoddo-api/.env \
+              -v /home/${{ secrets.SERVER_USER }}/rhoddo-api/uploads:/app/uploads \
+              -p 4001:4001 \
+              rhoddo-api:latest
+            rm /tmp/rhoddo-api.tar
+          EOF

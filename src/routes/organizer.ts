@@ -622,16 +622,20 @@ organizerRouter.delete('/promos/:promoId', async (req, res, next) => {
 
 // ---------- Fee preview (used by host UI when creating tiers) ----------
 
-organizerRouter.get('/fee-preview', (req, res) => {
-  const category = String(req.query.category || 'food');
-  const price = Number(req.query.price || 0);
-  const perTicket = computePerTicketFee(category, price);
-  const rule = FEE_RULES[category] ?? FEE_RULES.food;
-  res.json({
-    category,
-    ticketPriceINR: price,
-    perTicketFeeINR: perTicket,
-    rule,
-    hostKeepsINR: Math.max(0, price - perTicket),
-  });
+organizerRouter.get('/fee-preview', (req, res, next) => {
+  try {
+    const category = typeof req.query.category === 'string' ? req.query.category : 'food';
+    const price = typeof req.query.price === 'string' ? Number(req.query.price) : 0;
+    const perTicket = computePerTicketFee(category, price);
+    const rule = FEE_RULES[category] ?? FEE_RULES.food;
+    res.json({
+      category,
+      ticketPriceINR: price,
+      perTicketFeeINR: perTicket,
+      rule,
+      hostKeepsINR: Math.max(0, price - perTicket),
+    });
+  } catch (err) {
+    next(err);
+  }
 });

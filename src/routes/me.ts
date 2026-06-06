@@ -240,7 +240,7 @@ meRouter.post('/notifications/read-all', async (req, res, next) => {
 meRouter.post('/notifications/:id/opened', async (req, res, next) => {
   try {
     await prisma.notificationLog.updateMany({
-      where: { id: req.params.id, userId: req.auth!.sub },
+      where: { id: String(req.params.id), userId: req.auth!.sub },
       data: { openedAt: new Date(), readAt: new Date() },
     });
     res.json({ ok: true });

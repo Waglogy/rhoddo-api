@@ -59,7 +59,7 @@ savedEventsRouter.post('/', requireUser, async (req, res, next) => {
 savedEventsRouter.delete('/:eventId', requireUser, async (req, res, next) => {
   try {
     const userId = req.auth!.sub;
-    const eventId = req.params.eventId;
+    const eventId = String(req.params.eventId);
 
     await prisma.savedEvent.deleteMany({
       where: { userId, eventId },
@@ -75,7 +75,7 @@ savedEventsRouter.delete('/:eventId', requireUser, async (req, res, next) => {
 savedEventsRouter.get('/check/:eventId', requireUser, async (req, res, next) => {
   try {
     const userId = req.auth!.sub;
-    const eventId = req.params.eventId;
+    const eventId = String(req.params.eventId);
 
     const exists = await prisma.savedEvent.findUnique({
       where: { userId_eventId: { userId, eventId } },
