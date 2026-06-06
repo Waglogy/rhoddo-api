@@ -1,0 +1,281 @@
+// Rhoddo event ticketing — Prisma schema
+// SQLite for Phase 2 dev. Easy swap to Postgres at deploy time.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Users & Admins ----------
+
+model User {
+  id            String    @id @default(cuid())
+  email         String?   @unique
+  name          String
+  phone         String?   @unique
+  passwordHash  String?
+  googleSub     String?   @unique
+  avatarUrl     String?
+  emailVerified Boolean   @default(false)
+  phoneVerified Boolean   @default(false)
+  // Per-user notification preferences. JSON blob so we can evolve the
+  // shape (add topics, quiet hours, per-channel caps) without a migration
+  // every time. See backend/src/lib/notifPrefs.ts for the parsed type.
+  // Empty string means "not set yet" → code falls back to defaults.
+  notifPrefs    String    @default("")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  bookings      Booking[]
+  savedEvents   SavedEvent[]
+  deviceTokens  DeviceToken[]
+  notifications NotificationLog[]
+}
+
+// ---------- Push notifications ----------
+
+// One device (Expo push token) belonging to a user. A single user may have
+// multiple rows — phone + tablet, or same phone across reinstalls.
+model DeviceToken {
+  id        String   @id @default(cuid())
+  token     String   @unique               // ExponentPushToken[...]
+  platform  String                          // "ios" | "android"
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lastSeen  DateTime @default(now())
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// Audit trail of every notification we attempt to send. Used for the in-app
+// inbox, for fatigue scoring later, and to debug misses. Transactional sends
+// are logged the same way as nudges so the user sees them in the inbox.
+model NotificationLog {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      String                              // "booking_confirmed" | "check_in" | "nudge" | "reminder" | "digest" | "weather" | "festival"
+  title     String
+  body      String
+  data      String    @default("{}")            // JSON payload (deep-link route, eventId, etc.)
+  eventId   String?                             // denormalised for quick filtering
+  score     Float?                              // set by scorer for non-transactional sends
+  sentAt    DateTime  @default(now())
+  readAt    DateTime?
+  openedAt  DateTime?                           // when the user tapped it
+
+  @@index([userId, sentAt])
+}
+
+// One-time passcodes for Fast2SMS phone login.
+// Newest unconsumed, unexpired row for a phone is the active challenge.
+model OtpRequest {
+  id        String   @id @default(cuid())
+  phone     String
+  codeHash  String
+  attempts  Int      @default(0)
+  expiresAt DateTime
+  consumed  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([phone, createdAt])
+}
+
+model Admin {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String   @default("admin") // "admin" | "superadmin"
+  createdAt    DateTime @default(now())
+}
+
+// ---------- Organizers (host businesses listing on Rhoddo) ----------
+
+model Organizer {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String                    // contact person
+  businessName  String                    // public-facing brand
+  phone         String?
+  passwordHash  String
+  status        String   @default("pending") // pending | approved | suspended
+  // Payout (encrypt at rest in production)
+  payoutAccountName String?
+  payoutAccountNo   String?
+  payoutIfsc        String?
+  // Promotional credit — first 100 tickets free for new organizers
+  freeTicketsRemaining Int @default(100)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  approvedAt    DateTime?
+
+  venues        Venue[]
+}
+
+// ---------- Venues ----------
+
+model Venue {
+  id         String   @id @default(cuid())
+  name       String
+  kind       String   // "restaurant" | "resort" | "hall" | "monastery" | "outdoor"
+  district   String   // Gangtok, Pelling, ...
+  address    String
+  image      String
+  cover      String
+  rating     Float    @default(4.5)
+  blurb      String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  // Ownership — null = platform/admin-owned (legacy seed venues)
+  organizerId String?
+  organizer   Organizer? @relation(fields: [organizerId], references: [id], onDelete: SetNull)
+
+  events     Event[]
+
+  @@index([organizerId])
+}
+
+// ---------- Events & Ticket Tiers ----------
+
+model Event {
+  id            String       @id @default(cuid())
+  title         String
+  tagline       String
+  category      String       // "music" | "food" | "cultural" | "resort" | "adventure" | "festival"
+  district      String
+  date          DateTime
+  endDate       DateTime?
+  hostName      String
+  image         String
+  gallery       String       @default("[]") // JSON array of URLs
+  colorHint     String       @default("#C8402B")
+  priceFromINR  Int
+  about         String
+  tags          String       @default("[]") // JSON array
+  attendees     Int          @default(0)
+  rating        Float?
+  published     Boolean      @default(true)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  venueId       String
+  venue         Venue        @relation(fields: [venueId], references: [id], onDelete: Cascade)
+
+  tiers         TicketTier[]
+  bookings      Booking[]
+  savedBy       SavedEvent[]
+  promoCodes    PromoCode[]
+
+  @@index([category])
+  @@index([district])
+  @@index([date])
+}
+
+// ---------- Promo Codes ----------
+// Organizer-owned, scoped to a single event.
+
+model PromoCode {
+  id           String   @id @default(cuid())
+  code         String                    // case-insensitive, unique per event
+  kind         String   @default("percent") // percent | flat
+  amount       Int                       // % (0-100) or INR off
+  maxRedemptions Int?                    // null = unlimited
+  redeemedCount  Int    @default(0)
+  startsAt     DateTime?
+  endsAt       DateTime?
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  eventId      String
+  event        Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  bookings     Booking[]
+
+  @@unique([eventId, code])
+  @@index([eventId])
+}
+
+model TicketTier {
+  id        String   @id @default(cuid())
+  name      String
+  priceINR  Int
+  perks     String   @default("[]") // JSON array
+  capacity  Int      @default(100)
+  sold      Int      @default(0)
+
+  eventId   String
+  event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  tickets   Ticket[]
+}
+
+// ---------- Bookings & Tickets ----------
+
+model Booking {
+  id          String   @id @default(cuid())
+  orderNo     String   @unique
+  qty         Int
+  // Money breakdown — all in INR (paise-free, integer rupees)
+  subtotal    Int                           // qty * tier price BEFORE discount
+  discount    Int      @default(0)          // promo code discount applied
+  fee         Int                           // legacy buyer fee (now always 0)
+  platformFeeINR Int   @default(0)          // Rhoddo's per-booking commission (host pays, NOT buyer)
+  payoutINR   Int      @default(0)          // what the host actually receives = subtotal - discount - platformFeeINR
+  total       Int                           // what the BUYER pays = subtotal - discount  (no convenience fee, ever)
+  paymentRef  String?
+  status      String   @default("confirmed") // confirmed | cancelled | refunded
+  createdAt   DateTime @default(now())
+
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  eventId     String
+  event       Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  tierId      String
+
+  promoCodeId String?
+  promoCode   PromoCode? @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
+
+  tickets     Ticket[]
+}
+
+model Ticket {
+  id           String    @id @default(cuid())
+  code         String    @unique   // QR payload
+  checkedIn    Boolean   @default(false)
+  checkedInAt  DateTime?            // when it was scanned at the gate
+  checkedInBy  String?              // organizer.id that performed the scan
+  createdAt    DateTime  @default(now())
+
+  bookingId    String
+  booking      Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  tierId       String
+  tier         TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
+
+  @@index([checkedIn])
+}
+
+// ---------- Saved / Wishlisted Events ----------
+
+model SavedEvent {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  eventId   String
+  event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, eventId])
+  @@index([userId])
+}
