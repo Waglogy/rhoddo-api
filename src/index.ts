@@ -19,10 +19,20 @@ const app = express();
 
 // ---------- Middleware ----------
 
-const origins = (process.env.CORS_ORIGIN || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+const PROD_ORIGINS = [
+  'https://rhoddo.com',
+  'https://www.rhoddo.com',
+  'https://himato.in',
+  'https://www.himato.in',
+];
+
+const origins = [
+  ...(process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  ...PROD_ORIGINS,
+];
 
 app.use(
   cors({
