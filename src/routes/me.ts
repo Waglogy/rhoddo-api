@@ -7,6 +7,37 @@ import { parsePrefs, sanitize, DEFAULT_PREFS } from '../lib/notifPrefs.js';
 
 export const meRouter = Router();
 
+// Public router for account deletion — no auth required.
+// Play Store mandates a web-accessible deletion flow.
+export const mePublicRouter = Router();
+
+mePublicRouter.post('/request-deletion', async (req, res, next) => {
+  try {
+    const { email } = req.body ?? {};
+    if (!email || typeof email !== 'string') {
+      throw badRequest('Email is required');
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { email: email.toLowerCase().trim() },
+    });
+
+    if (!user) {
+      // Don't reveal whether the account exists — always return success.
+      res.json({ ok: true });
+      return;
+    }
+
+    // Cascade delete: Prisma schema has onDelete: Cascade on all User
+    // relations (bookings, tickets, savedEvents, deviceTokens, notifications).
+    await prisma.user.delete({ where: { id: user.id } });
+
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // All /me routes require a valid end-user token (not organizer / admin).
 meRouter.use(requireUser);
 
@@ -248,6 +279,15 @@ meRouter.post('/notifications/:id/opened', async (req, res, next) => {
     next(err);
   }
 });
+
+// ---------- Account deletion (public — no auth) ----------
+//
+// Play Store requires a web-accessible way to request account deletion.
+// This endpoint is intentionally mounted BEFORE the requireUser middleware
+// below, so it lives on a separate mini-router attached in index.ts.
+// See meDeleteRouter below.
+
+// ---------- helpers ----------
 
 function safeParse(raw: string): unknown {
   try {
