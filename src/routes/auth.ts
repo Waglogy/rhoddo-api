@@ -8,6 +8,7 @@ import { badRequest, conflict, unauthorized, HttpError } from '../lib/errors.js'
 import { sendOtpViaFast2Sms } from '../lib/fast2sms.js';
 import { sendPushToUser } from '../lib/push.js';
 import {
+  OTP_DEV_BYPASS,
   OTP_MAX_ATTEMPTS,
   OTP_RESEND_COOLDOWN_SECONDS,
   OTP_TTL_SECONDS,
@@ -259,10 +260,13 @@ authRouter.post('/otp/request', async (req, res, next) => {
     const phoneE164 = toE164India(core);
 
     // Cooldown: don't re-send if the most recent request is <45s old.
-    const last = await prisma.otpRequest.findFirst({
-      where: { phone: phoneE164 },
-      orderBy: { createdAt: 'desc' },
-    });
+    // Skipped under the dev bypass so testers aren't rate-limited.
+    const last = OTP_DEV_BYPASS
+      ? null
+      : await prisma.otpRequest.findFirst({
+          where: { phone: phoneE164 },
+          orderBy: { createdAt: 'desc' },
+        });
     if (last) {
       const ageSec = (Date.now() - last.createdAt.getTime()) / 1000;
       if (ageSec < OTP_RESEND_COOLDOWN_SECONDS) {
@@ -313,32 +317,39 @@ authRouter.post('/otp/verify', async (req, res, next) => {
     if (!core) throw badRequest('Enter a valid 10-digit Indian mobile number');
     const phoneE164 = toE164India(core);
 
-    const otp = await prisma.otpRequest.findFirst({
-      where: { phone: phoneE164, consumed: false },
-      orderBy: { createdAt: 'desc' },
-    });
+    // DEV ONLY: when OTP_DEV_BYPASS is on we skip the stored-code check
+    // entirely and accept any well-formed 6-digit code. A real JWT is still
+    // issued below, so the rest of the app behaves exactly as in production.
+    if (OTP_DEV_BYPASS) {
+      console.log(`[otp:dev-bypass] ✅ accepting any code for ${phoneE164}`);
+    } else {
+      const otp = await prisma.otpRequest.findFirst({
+        where: { phone: phoneE164, consumed: false },
+        orderBy: { createdAt: 'desc' },
+      });
 
-    if (!otp) throw badRequest('No active code — request a new one');
-    if (otp.expiresAt.getTime() < Date.now()) {
-      throw badRequest('Code expired — request a new one');
-    }
-    if (otp.attempts >= OTP_MAX_ATTEMPTS) {
-      throw new HttpError(429, 'Too many attempts — request a new code');
-    }
+      if (!otp) throw badRequest('No active code — request a new one');
+      if (otp.expiresAt.getTime() < Date.now()) {
+        throw badRequest('Code expired — request a new one');
+      }
+      if (otp.attempts >= OTP_MAX_ATTEMPTS) {
+        throw new HttpError(429, 'Too many attempts — request a new code');
+      }
 
-    const ok = await compareOtp(parsed.data.code, otp.codeHash);
-    if (!ok) {
+      const ok = await compareOtp(parsed.data.code, otp.codeHash);
+      if (!ok) {
+        await prisma.otpRequest.update({
+          where: { id: otp.id },
+          data: { attempts: { increment: 1 } },
+        });
+        throw unauthorized('Incorrect code');
+      }
+
       await prisma.otpRequest.update({
         where: { id: otp.id },
-        data: { attempts: { increment: 1 } },
+        data: { consumed: true },
       });
-      throw unauthorized('Incorrect code');
     }
-
-    await prisma.otpRequest.update({
-      where: { id: otp.id },
-      data: { consumed: true },
-    });
 
     // Upsert user by canonical phone.
     let isNewUser = false;

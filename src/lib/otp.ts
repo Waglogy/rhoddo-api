@@ -5,6 +5,17 @@ export const OTP_TTL_SECONDS = Number(process.env.OTP_TTL_SECONDS || 300); // 5 
 export const OTP_MAX_ATTEMPTS = 5;
 export const OTP_RESEND_COOLDOWN_SECONDS = 45;
 
+// DEV ONLY — accept ANY 6-digit code on /auth/otp/verify and skip the resend
+// cooldown, so the app can be tested before the Fast2SMS DLT sender is live
+// (pending TRAI/DLT approval). A real JWT is still issued, so authenticated
+// routes work normally.
+//
+// Hard-gated: enabled only when OTP_DEV_BYPASS=true AND we are NOT in
+// production — it can never silently weaken a prod deploy. Remove this (or
+// leave OTP_DEV_BYPASS unset) once real SMS OTP delivery is wired up.
+export const OTP_DEV_BYPASS =
+  process.env.OTP_DEV_BYPASS === 'true' && process.env.NODE_ENV !== 'production';
+
 // Generate a cryptographically random 6-digit OTP.
 export function generateOtpCode(): string {
   // 0-999999 via rejection sampling on a 4-byte buffer
