@@ -271,7 +271,19 @@ meRouter.post('/notifications/:id/opened', async (req, res, next) => {
 // This endpoint is intentionally mounted BEFORE the requireUser middleware
 // below, so it lives on a separate mini-router attached in index.ts.
 // See meDeleteRouter below.
-// ---------- helpers ----------
+// ---------- Account deletion (authenticated) ----------
+//
+// The mobile app calls DELETE /me with a valid user token. Cascade-deletes
+// all related data (bookings, tickets, saved events, device tokens, notifs).
+meRouter.delete('/', async (req, res, next) => {
+    try {
+        await prisma.user.delete({ where: { id: req.auth.sub } });
+        res.json({ ok: true });
+    }
+    catch (err) {
+        next(err);
+    }
+});
 function safeParse(raw) {
     try {
         return JSON.parse(raw);

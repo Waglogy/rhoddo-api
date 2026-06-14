@@ -10,7 +10,7 @@ import { bookingsRouter } from './routes/bookings.js';
 import { adminRouter } from './routes/admin.js';
 import { organizerRouter } from './routes/organizer.js';
 import { ticketsRouter } from './routes/tickets.js';
-import { meRouter } from './routes/me.js';
+import { meRouter, mePublicRouter } from './routes/me.js';
 import { savedEventsRouter } from './routes/savedEvents.js';
 import { HttpError } from './lib/errors.js';
 const app = express();
@@ -61,7 +61,8 @@ app.use('/bookings', bookingsRouter);
 app.use('/admin', adminRouter);
 app.use('/organizer', organizerRouter);
 app.use('/tickets', ticketsRouter);
-app.use('/me', meRouter);
+app.use('/me', mePublicRouter); // public (no auth) — account deletion
+app.use('/me', meRouter); // authenticated user routes
 app.use('/saved-events', savedEventsRouter);
 // ---------- Error handler ----------
 app.use((err, _req, res, _next) => {
