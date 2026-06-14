@@ -14,6 +14,7 @@ import { ticketsRouter } from './routes/tickets.js';
 import { meRouter, mePublicRouter } from './routes/me.js';
 import { savedEventsRouter } from './routes/savedEvents.js';
 import { HttpError } from './lib/errors.js';
+import { startFestivalCron } from './lib/festivalCron.js';
 
 const app = express();
 
@@ -99,4 +100,5 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 const PORT = Number(process.env.PORT || 4001);
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Rhoddo backend listening on http://localhost:${PORT}`);
+  startFestivalCron();
 });

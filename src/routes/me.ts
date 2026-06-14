@@ -75,7 +75,7 @@ meRouter.get('/', async (req, res, next) => {
 meRouter.patch('/', async (req, res, next) => {
   try {
     const body = req.body ?? {};
-    const data: { name?: string; avatarUrl?: string | null } = {};
+    const data: { name?: string; email?: string; avatarUrl?: string | null } = {};
 
     if (body.name !== undefined) {
       if (typeof body.name !== 'string') throw badRequest('name must be a string');
@@ -83,6 +83,21 @@ meRouter.patch('/', async (req, res, next) => {
       if (trimmed.length < 1) throw badRequest('name cannot be empty');
       if (trimmed.length > 80) throw badRequest('name is too long');
       data.name = trimmed;
+    }
+
+    if (body.email !== undefined) {
+      if (typeof body.email !== 'string') throw badRequest('email must be a string');
+      const trimmed = body.email.trim().toLowerCase();
+      if (trimmed.length > 0 && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+        throw badRequest('Invalid email format');
+      }
+      if (trimmed.length > 0) {
+        const existing = await prisma.user.findUnique({ where: { email: trimmed } });
+        if (existing && existing.id !== req.auth!.sub) {
+          throw badRequest('This email is already in use');
+        }
+        data.email = trimmed;
+      }
     }
 
     if (body.avatarUrl !== undefined) {
@@ -274,6 +289,46 @@ meRouter.post('/notifications/:id/opened', async (req, res, next) => {
       where: { id: String(req.params.id), userId: req.auth!.sub },
       data: { openedAt: new Date(), readAt: new Date() },
     });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Delete a notification — blocked for booking_confirmed/check_in kinds
+// whose linked event hasn't passed yet.
+meRouter.delete('/notifications/:id', async (req, res, next) => {
+  try {
+    const userId = req.auth!.sub;
+    const notif = await prisma.notificationLog.findFirst({
+      where: { id: String(req.params.id), userId },
+    });
+    if (!notif) {
+      res.status(404).json({ error: 'Notification not found' });
+      return;
+    }
+
+    // Protect booking notifications until the event has passed
+    if (
+      (notif.kind === 'booking_confirmed' || notif.kind === 'check_in') &&
+      notif.eventId
+    ) {
+      const event = await prisma.event.findUnique({
+        where: { id: notif.eventId },
+        select: { date: true, endDate: true },
+      });
+      if (event) {
+        const expiry = event.endDate ?? event.date;
+        if (expiry > new Date()) {
+          res.status(403).json({
+            error: 'Cannot delete booking notifications for upcoming events',
+          });
+          return;
+        }
+      }
+    }
+
+    await prisma.notificationLog.delete({ where: { id: notif.id } });
     res.json({ ok: true });
   } catch (err) {
     next(err);
