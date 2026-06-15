@@ -222,7 +222,11 @@ authRouter.post('/google', async (req, res, next) => {
           emailVerified,
         },
       });
-      sendWelcomeNotification(user.id, user.name);
+      // Only send welcome notification if Google gave us a real name.
+      // If name fell back to "Traveller", PATCH /me will send it after profile setup.
+      if (user.name !== 'Traveller') {
+        sendWelcomeNotification(user.id, user.name);
+      }
     }
 
     const token = signToken({
@@ -363,7 +367,8 @@ authRouter.post('/otp/verify', async (req, res, next) => {
         },
       });
       isNewUser = true;
-      sendWelcomeNotification(user.id, user.name);
+      // Welcome notification is sent after the user completes their profile
+      // (see PATCH /me) so we greet them by their chosen name, not "Traveller".
     } else if (!user.phoneVerified) {
       user = await prisma.user.update({
         where: { id: user.id },

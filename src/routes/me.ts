@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import { badRequest } from '../lib/errors.js';
-import { isValidExpoPushToken } from '../lib/push.js';
+import { isValidExpoPushToken, sendPushToUser } from '../lib/push.js';
 import { parsePrefs, sanitize, DEFAULT_PREFS } from '../lib/notifPrefs.js';
 
 export const meRouter = Router();
@@ -120,6 +120,11 @@ meRouter.patch('/', async (req, res, next) => {
       throw badRequest('Nothing to update');
     }
 
+    // Check if this is a first-time profile setup (name changing from default).
+    const prev = data.name
+      ? await prisma.user.findUnique({ where: { id: req.auth!.sub }, select: { name: true } })
+      : null;
+
     const user = await prisma.user.update({
       where: { id: req.auth!.sub },
       data,
@@ -133,6 +138,18 @@ meRouter.patch('/', async (req, res, next) => {
         phoneVerified: true,
       },
     });
+
+    // Send welcome notification once the user has set their real name.
+    if (prev && prev.name === 'Traveller' && user.name !== 'Traveller') {
+      sendPushToUser({
+        userId: user.id,
+        kind: 'nudge',
+        title: `Welcome to Rhoddo, ${user.name}!`,
+        body: 'Discover festivals, events, and experiences across Sikkim - all in one place. Explore the festival calendar to get started!',
+        data: { route: '/(tabs)/home' },
+      }).catch(() => {});
+    }
+
     res.json({ user });
   } catch (err) {
     next(err);
