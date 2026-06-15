@@ -58,6 +58,8 @@ meRouter.get('/', async (req, res, next) => {
         id: true,
         email: true,
         name: true,
+        gender: true,
+        avatar: true,
         phone: true,
         avatarUrl: true,
         emailVerified: true,
@@ -75,7 +77,8 @@ meRouter.get('/', async (req, res, next) => {
 meRouter.patch('/', async (req, res, next) => {
   try {
     const body = req.body ?? {};
-    const data: { name?: string; email?: string; avatarUrl?: string | null } = {};
+    const VALID_AVATARS = ['boy1', 'boy2', 'boy3', 'girl1', 'girl2', 'girl3'];
+    const data: { name?: string; gender?: string; avatar?: string | null; email?: string; avatarUrl?: string | null } = {};
 
     if (body.name !== undefined) {
       if (typeof body.name !== 'string') throw badRequest('name must be a string');
@@ -83,6 +86,23 @@ meRouter.patch('/', async (req, res, next) => {
       if (trimmed.length < 1) throw badRequest('name cannot be empty');
       if (trimmed.length > 80) throw badRequest('name is too long');
       data.name = trimmed;
+    }
+
+    if (body.gender !== undefined) {
+      if (typeof body.gender !== 'string') throw badRequest('gender must be a string');
+      const g = body.gender.toLowerCase();
+      if (g !== 'male' && g !== 'female') throw badRequest('gender must be "male" or "female"');
+      data.gender = g;
+    }
+
+    if (body.avatar !== undefined) {
+      if (body.avatar === null || body.avatar === '') {
+        data.avatar = null;
+      } else if (typeof body.avatar !== 'string' || !VALID_AVATARS.includes(body.avatar)) {
+        throw badRequest(`avatar must be one of: ${VALID_AVATARS.join(', ')}`);
+      } else {
+        data.avatar = body.avatar;
+      }
     }
 
     if (body.email !== undefined) {
@@ -132,6 +152,8 @@ meRouter.patch('/', async (req, res, next) => {
         id: true,
         email: true,
         name: true,
+        gender: true,
+        avatar: true,
         phone: true,
         avatarUrl: true,
         emailVerified: true,

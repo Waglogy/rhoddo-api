@@ -65,7 +65,7 @@ authRouter.post('/register', async (req, res, next) => {
     const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
     res.status(201).json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
     });
   } catch (err) {
     next(err);
@@ -87,7 +87,7 @@ authRouter.post('/login', async (req, res, next) => {
     const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
     });
   } catch (err) {
     next(err);
@@ -236,7 +236,7 @@ authRouter.post('/google', async (req, res, next) => {
     });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
     });
   } catch (err) {
     next(err);
@@ -383,7 +383,7 @@ authRouter.post('/otp/verify', async (req, res, next) => {
     });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
       isNewUser,
     });
   } catch (err) {

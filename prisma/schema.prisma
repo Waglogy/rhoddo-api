@@ -15,10 +15,12 @@ model User {
   id            String    @id @default(cuid())
   email         String?   @unique
   name          String
+  gender        String?               // "male" | "female"
   phone         String?   @unique
   passwordHash  String?
   googleSub     String?   @unique
-  avatarUrl     String?
+  avatar        String?               // local avatar key e.g. "boy2", "girl1"
+  avatarUrl     String?               // external avatar URL (Google etc.)
   emailVerified Boolean   @default(false)
   phoneVerified Boolean   @default(false)
   // Per-user notification preferences. JSON blob so we can evolve the
