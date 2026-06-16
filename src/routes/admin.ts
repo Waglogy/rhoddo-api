@@ -13,6 +13,7 @@ import {
   toJson,
 } from '../lib/serialize.js';
 import { sendPushToUser } from '../lib/push.js';
+import { sendEveNotifications, sendMorningNotifications } from '../lib/festivalCron.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
@@ -650,6 +651,29 @@ adminRouter.get('/notifications/history', async (_req, res, next) => {
       .slice(0, 50);
 
     res.json({ history });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /admin/notifications/festival-trigger
+// Manual trigger for festival notifications (eve or morning).
+const festivalTriggerSchema = z.object({
+  type: z.enum(['eve', 'morning']),
+});
+
+adminRouter.post('/notifications/festival-trigger', async (req, res, next) => {
+  try {
+    const parsed = festivalTriggerSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('type must be "eve" or "morning"');
+
+    if (parsed.data.type === 'eve') {
+      await sendEveNotifications();
+    } else {
+      await sendMorningNotifications();
+    }
+
+    res.json({ ok: true, type: parsed.data.type });
   } catch (err) {
     next(err);
   }

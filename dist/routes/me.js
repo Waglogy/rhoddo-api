@@ -5,6 +5,32 @@ import { badRequest } from '../lib/errors.js';
 import { isValidExpoPushToken } from '../lib/push.js';
 import { parsePrefs, sanitize } from '../lib/notifPrefs.js';
 export const meRouter = Router();
+// Public router for account deletion — no auth required.
+// Play Store mandates a web-accessible deletion flow.
+export const mePublicRouter = Router();
+mePublicRouter.post('/request-deletion', async (req, res, next) => {
+    try {
+        const { email } = req.body ?? {};
+        if (!email || typeof email !== 'string') {
+            throw badRequest('Email is required');
+        }
+        const user = await prisma.user.findUnique({
+            where: { email: email.toLowerCase().trim() },
+        });
+        if (!user) {
+            // Don't reveal whether the account exists — always return success.
+            res.json({ ok: true });
+            return;
+        }
+        // Cascade delete: Prisma schema has onDelete: Cascade on all User
+        // relations (bookings, tickets, savedEvents, deviceTokens, notifications).
+        await prisma.user.delete({ where: { id: user.id } });
+        res.json({ ok: true });
+    }
+    catch (err) {
+        next(err);
+    }
+});
 // All /me routes require a valid end-user token (not organizer / admin).
 meRouter.use(requireUser);
 // ---------- Profile ----------
@@ -51,6 +77,21 @@ meRouter.patch('/', async (req, res, next) => {
             if (trimmed.length > 80)
                 throw badRequest('name is too long');
             data.name = trimmed;
+        }
+        if (body.email !== undefined) {
+            if (typeof body.email !== 'string')
+                throw badRequest('email must be a string');
+            const trimmed = body.email.trim().toLowerCase();
+            if (trimmed.length > 0 && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+                throw badRequest('Invalid email format');
+            }
+            if (trimmed.length > 0) {
+                const existing = await prisma.user.findUnique({ where: { email: trimmed } });
+                if (existing && existing.id !== req.auth.sub) {
+                    throw badRequest('This email is already in use');
+                }
+                data.email = trimmed;
+            }
         }
         if (body.avatarUrl !== undefined) {
             if (body.avatarUrl === null || body.avatarUrl === '') {
@@ -233,6 +274,61 @@ meRouter.post('/notifications/:id/opened', async (req, res, next) => {
             where: { id: String(req.params.id), userId: req.auth.sub },
             data: { openedAt: new Date(), readAt: new Date() },
         });
+        res.json({ ok: true });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+// Delete a notification — blocked for booking_confirmed/check_in kinds
+// whose linked event hasn't passed yet.
+meRouter.delete('/notifications/:id', async (req, res, next) => {
+    try {
+        const userId = req.auth.sub;
+        const notif = await prisma.notificationLog.findFirst({
+            where: { id: String(req.params.id), userId },
+        });
+        if (!notif) {
+            res.status(404).json({ error: 'Notification not found' });
+            return;
+        }
+        // Protect booking notifications until the event has passed
+        if ((notif.kind === 'booking_confirmed' || notif.kind === 'check_in') &&
+            notif.eventId) {
+            const event = await prisma.event.findUnique({
+                where: { id: notif.eventId },
+                select: { date: true, endDate: true },
+            });
+            if (event) {
+                const expiry = event.endDate ?? event.date;
+                if (expiry > new Date()) {
+                    res.status(403).json({
+                        error: 'Cannot delete booking notifications for upcoming events',
+                    });
+                    return;
+                }
+            }
+        }
+        await prisma.notificationLog.delete({ where: { id: notif.id } });
+        res.json({ ok: true });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+// ---------- Account deletion (public — no auth) ----------
+//
+// Play Store requires a web-accessible way to request account deletion.
+// This endpoint is intentionally mounted BEFORE the requireUser middleware
+// below, so it lives on a separate mini-router attached in index.ts.
+// See meDeleteRouter below.
+// ---------- Account deletion (authenticated) ----------
+//
+// The mobile app calls DELETE /me with a valid user token. Cascade-deletes
+// all related data (bookings, tickets, saved events, device tokens, notifs).
+meRouter.delete('/', async (req, res, next) => {
+    try {
+        await prisma.user.delete({ where: { id: req.auth.sub } });
         res.json({ ok: true });
     }
     catch (err) {

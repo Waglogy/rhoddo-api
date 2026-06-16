@@ -8,10 +8,11 @@ export async function sendOtpViaFast2Sms({ phone, code }) {
     const apiKey = process.env.FAST2SMS_API_KEY;
     const senderId = process.env.FAST2SMS_SENDER_ID;
     const templateId = process.env.FAST2SMS_DLT_TEMPLATE_ID;
-    if (!apiKey || !senderId || !templateId) {
+    const entityId = process.env.FAST2SMS_ENTITY_ID;
+    if (!apiKey || !senderId || !templateId || !entityId) {
         // In dev, skip the network call and log the code so you can still test.
         if (process.env.NODE_ENV !== 'production') {
-            console.log(`[fast2sms:dev] would send OTP ${code} to ${phone} (missing API_KEY / SENDER_ID / DLT_TEMPLATE_ID)`);
+            console.log(`[fast2sms:dev] would send OTP ${code} to ${phone} (missing API_KEY / SENDER_ID / DLT_TEMPLATE_ID / ENTITY_ID)`);
             return;
         }
         throw new Error('Fast2SMS env not configured');
@@ -24,6 +25,7 @@ export async function sendOtpViaFast2Sms({ phone, code }) {
     url.searchParams.set('variables_values', code);
     url.searchParams.set('flash', '0');
     url.searchParams.set('numbers', phone);
+    url.searchParams.set('entity_id', entityId);
     const res = await fetch(url.toString(), { method: 'GET' });
     const text = await res.text();
     let data = null;

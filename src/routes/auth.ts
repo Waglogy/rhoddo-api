@@ -6,7 +6,9 @@ import { prisma } from '../db.js';
 import { signToken } from '../lib/jwt.js';
 import { badRequest, conflict, unauthorized, HttpError } from '../lib/errors.js';
 import { sendOtpViaFast2Sms } from '../lib/fast2sms.js';
+import { sendPushToUser } from '../lib/push.js';
 import {
+  OTP_DEV_BYPASS,
   OTP_MAX_ATTEMPTS,
   OTP_RESEND_COOLDOWN_SECONDS,
   OTP_TTL_SECONDS,
@@ -18,6 +20,17 @@ import {
 } from '../lib/otp.js';
 
 export const authRouter = Router();
+
+// Welcome notification for new signups — fire-and-forget
+function sendWelcomeNotification(userId: string, name: string) {
+  sendPushToUser({
+    userId,
+    kind: 'nudge',
+    title: `Welcome to Rhoddo, ${name}!`,
+    body: 'Discover festivals, events, and experiences across Sikkim - all in one place. Explore the festival calendar to get started!',
+    data: { route: '/(tabs)/home' },
+  }).catch(() => {});
+}
 
 const registerSchema = z.object({
   email: z.string().email(),
@@ -47,10 +60,12 @@ authRouter.post('/register', async (req, res, next) => {
       data: { email, name, passwordHash, phone },
     });
 
+    sendWelcomeNotification(user.id, user.name);
+
     const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
     res.status(201).json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
     });
   } catch (err) {
     next(err);
@@ -72,7 +87,7 @@ authRouter.post('/login', async (req, res, next) => {
     const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
     });
   } catch (err) {
     next(err);
@@ -207,6 +222,11 @@ authRouter.post('/google', async (req, res, next) => {
           emailVerified,
         },
       });
+      // Only send welcome notification if Google gave us a real name.
+      // If name fell back to "Traveller", PATCH /me will send it after profile setup.
+      if (user.name !== 'Traveller') {
+        sendWelcomeNotification(user.id, user.name);
+      }
     }
 
     const token = signToken({
@@ -216,7 +236,7 @@ authRouter.post('/google', async (req, res, next) => {
     });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
     });
   } catch (err) {
     next(err);
@@ -244,10 +264,13 @@ authRouter.post('/otp/request', async (req, res, next) => {
     const phoneE164 = toE164India(core);
 
     // Cooldown: don't re-send if the most recent request is <45s old.
-    const last = await prisma.otpRequest.findFirst({
-      where: { phone: phoneE164 },
-      orderBy: { createdAt: 'desc' },
-    });
+    // Skipped under the dev bypass so testers aren't rate-limited.
+    const last = OTP_DEV_BYPASS
+      ? null
+      : await prisma.otpRequest.findFirst({
+          where: { phone: phoneE164 },
+          orderBy: { createdAt: 'desc' },
+        });
     if (last) {
       const ageSec = (Date.now() - last.createdAt.getTime()) / 1000;
       if (ageSec < OTP_RESEND_COOLDOWN_SECONDS) {
@@ -298,34 +321,42 @@ authRouter.post('/otp/verify', async (req, res, next) => {
     if (!core) throw badRequest('Enter a valid 10-digit Indian mobile number');
     const phoneE164 = toE164India(core);
 
-    const otp = await prisma.otpRequest.findFirst({
-      where: { phone: phoneE164, consumed: false },
-      orderBy: { createdAt: 'desc' },
-    });
+    // DEV ONLY: when OTP_DEV_BYPASS is on we skip the stored-code check
+    // entirely and accept any well-formed 6-digit code. A real JWT is still
+    // issued below, so the rest of the app behaves exactly as in production.
+    if (OTP_DEV_BYPASS) {
+      console.log(`[otp:dev-bypass] ✅ accepting any code for ${phoneE164}`);
+    } else {
+      const otp = await prisma.otpRequest.findFirst({
+        where: { phone: phoneE164, consumed: false },
+        orderBy: { createdAt: 'desc' },
+      });
 
-    if (!otp) throw badRequest('No active code — request a new one');
-    if (otp.expiresAt.getTime() < Date.now()) {
-      throw badRequest('Code expired — request a new one');
-    }
-    if (otp.attempts >= OTP_MAX_ATTEMPTS) {
-      throw new HttpError(429, 'Too many attempts — request a new code');
-    }
+      if (!otp) throw badRequest('No active code — request a new one');
+      if (otp.expiresAt.getTime() < Date.now()) {
+        throw badRequest('Code expired — request a new one');
+      }
+      if (otp.attempts >= OTP_MAX_ATTEMPTS) {
+        throw new HttpError(429, 'Too many attempts — request a new code');
+      }
 
-    const ok = await compareOtp(parsed.data.code, otp.codeHash);
-    if (!ok) {
+      const ok = await compareOtp(parsed.data.code, otp.codeHash);
+      if (!ok) {
+        await prisma.otpRequest.update({
+          where: { id: otp.id },
+          data: { attempts: { increment: 1 } },
+        });
+        throw unauthorized('Incorrect code');
+      }
+
       await prisma.otpRequest.update({
         where: { id: otp.id },
-        data: { attempts: { increment: 1 } },
+        data: { consumed: true },
       });
-      throw unauthorized('Incorrect code');
     }
 
-    await prisma.otpRequest.update({
-      where: { id: otp.id },
-      data: { consumed: true },
-    });
-
     // Upsert user by canonical phone.
+    let isNewUser = false;
     let user = await prisma.user.findUnique({ where: { phone: phoneE164 } });
     if (!user) {
       user = await prisma.user.create({
@@ -335,6 +366,9 @@ authRouter.post('/otp/verify', async (req, res, next) => {
           phoneVerified: true,
         },
       });
+      isNewUser = true;
+      // Welcome notification is sent after the user completes their profile
+      // (see PATCH /me) so we greet them by their chosen name, not "Traveller".
     } else if (!user.phoneVerified) {
       user = await prisma.user.update({
         where: { id: user.id },
@@ -349,7 +383,8 @@ authRouter.post('/otp/verify', async (req, res, next) => {
     });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
+      isNewUser,
     });
   } catch (err) {
     next(err);

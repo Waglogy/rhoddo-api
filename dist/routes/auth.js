@@ -6,8 +6,19 @@ import { prisma } from '../db.js';
 import { signToken } from '../lib/jwt.js';
 import { badRequest, conflict, unauthorized, HttpError } from '../lib/errors.js';
 import { sendOtpViaFast2Sms } from '../lib/fast2sms.js';
+import { sendPushToUser } from '../lib/push.js';
 import { OTP_MAX_ATTEMPTS, OTP_RESEND_COOLDOWN_SECONDS, OTP_TTL_SECONDS, compareOtp, generateOtpCode, hashOtp, normaliseIndianPhone, toE164India, } from '../lib/otp.js';
 export const authRouter = Router();
+// Welcome notification for new signups — fire-and-forget
+function sendWelcomeNotification(userId, name) {
+    sendPushToUser({
+        userId,
+        kind: 'nudge',
+        title: `Welcome to Rhoddo, ${name}!`,
+        body: 'Discover festivals, events, and experiences across Sikkim - all in one place. Explore the festival calendar to get started!',
+        data: { route: '/(tabs)/home' },
+    }).catch(() => { });
+}
 const registerSchema = z.object({
     email: z.string().email(),
     name: z.string().min(1).max(80),
@@ -32,6 +43,7 @@ authRouter.post('/register', async (req, res, next) => {
         const user = await prisma.user.create({
             data: { email, name, passwordHash, phone },
         });
+        sendWelcomeNotification(user.id, user.name);
         const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
         res.status(201).json({
             token,
@@ -183,6 +195,7 @@ authRouter.post('/google', async (req, res, next) => {
                     emailVerified,
                 },
             });
+            sendWelcomeNotification(user.id, user.name);
         }
         const token = signToken({
             sub: user.id,
@@ -288,6 +301,7 @@ authRouter.post('/otp/verify', async (req, res, next) => {
             data: { consumed: true },
         });
         // Upsert user by canonical phone.
+        let isNewUser = false;
         let user = await prisma.user.findUnique({ where: { phone: phoneE164 } });
         if (!user) {
             user = await prisma.user.create({
@@ -297,6 +311,8 @@ authRouter.post('/otp/verify', async (req, res, next) => {
                     phoneVerified: true,
                 },
             });
+            isNewUser = true;
+            sendWelcomeNotification(user.id, user.name);
         }
         else if (!user.phoneVerified) {
             user = await prisma.user.update({
@@ -312,6 +328,7 @@ authRouter.post('/otp/verify', async (req, res, next) => {
         res.json({
             token,
             user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+            isNewUser,
         });
     }
     catch (err) {
