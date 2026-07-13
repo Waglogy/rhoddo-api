@@ -202,13 +202,28 @@ const eventSchema = z.object({
 adminRouter.get('/events', async (_req, res, next) => {
   try {
     const events = await prisma.event.findMany({
-      include: { tiers: true, venue: true, _count: { select: { bookings: true } } },
+      include: {
+        tiers: true,
+        venue: { include: { organizer: true } },
+        _count: { select: { bookings: true } },
+      },
       orderBy: { date: 'desc' },
     });
     res.json({
       events: events.map((e) => ({
         ...serializeEvent(e),
         bookingCount: e._count.bookings,
+        // Host attribution: events belong to an organizer via their venue.
+        // Legacy/platform-owned venues have no organizer → null (grouped as
+        // "Platform" on the admin side).
+        organizer: e.venue?.organizer
+          ? {
+              id: e.venue.organizer.id,
+              businessName: e.venue.organizer.businessName,
+              name: e.venue.organizer.name,
+              status: e.venue.organizer.status,
+            }
+          : null,
       })),
     });
   } catch (err) {
@@ -329,6 +344,27 @@ adminRouter.delete('/events/:id', async (req, res, next) => {
   try {
     await prisma.event.delete({ where: { id: String(req.params.id) } });
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /admin/events/:id/publish — pause or publish a single event.
+// Paused (published: false) events are hidden from every user-facing endpoint
+// (list, featured, and single detail). Lightweight sibling of PUT /events/:id
+// so the admin list can toggle without resending the whole event payload.
+const publishSchema = z.object({ published: z.boolean() });
+
+adminRouter.patch('/events/:id/publish', async (req, res, next) => {
+  try {
+    const parsed = publishSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('published must be a boolean');
+    const event = await prisma.event.update({
+      where: { id: String(req.params.id) },
+      data: { published: parsed.data.published },
+      include: { tiers: true, venue: true },
+    });
+    res.json({ event: serializeEvent(event) });
   } catch (err) {
     next(err);
   }

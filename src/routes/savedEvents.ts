@@ -12,7 +12,9 @@ savedEventsRouter.get('/', requireUser, async (req, res, next) => {
   try {
     const userId = req.auth!.sub;
     const saved = await prisma.savedEvent.findMany({
-      where: { userId },
+      // Hide paused (unpublished) events from the wishlist too — pausing an
+      // event should remove it from every user-facing surface.
+      where: { userId, event: { published: true } },
       include: {
         event: {
           include: { tiers: true, venue: true },

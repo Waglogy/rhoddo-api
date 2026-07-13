@@ -86,7 +86,9 @@ eventsRouter.get('/:id', async (req, res, next) => {
         },
       },
     });
-    if (!event) throw notFound('Event not found');
+    // Treat a paused (unpublished) event exactly like a missing one — a user
+    // with a saved/deep-linked id must not be able to view or book it.
+    if (!event || !event.published) throw notFound('Event not found');
     const booked = event.bookings.reduce((sum, b) => sum + b.qty, 0);
     res.json({ event: serializeEvent({ ...event, attendees: booked }) });
   } catch (err) {
