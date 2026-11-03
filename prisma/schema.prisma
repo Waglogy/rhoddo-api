@@ -104,19 +104,35 @@ model Organizer {
   name          String                    // contact person
   businessName  String                    // public-facing brand
   phone         String?
+  phoneVerified Boolean  @default(false)     // confirmed by OTP, or by an admin after calling them
   passwordHash  String
   status        String   @default("pending") // pending | approved | suspended
   // Payout (encrypt at rest in production)
   payoutAccountName String?
   payoutAccountNo   String?
   payoutIfsc        String?
-  // Promotional credit — first 100 tickets free for new organizers
-  freeTicketsRemaining Int @default(100)
+  // Free allowance — a host's first 30 paid tickets carry no Rhoddo fee
+  freeTicketsRemaining Int @default(30)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   approvedAt    DateTime?
 
   venues        Venue[]
+  feePayments   FeePayment[]
+}
+
+// A Rhoddo fee payment from a host, recorded by hand by an admin.
+model FeePayment {
+  id          String    @id @default(cuid())
+  amountINR   Int
+  note        String?
+  paidAt      DateTime  @default(now())
+  recordedBy  String    // admin id
+
+  organizerId String
+  organizer   Organizer @relation(fields: [organizerId], references: [id], onDelete: Restrict)
+
+  @@index([organizerId, paidAt])
 }
 
 // ---------- Venues ----------
@@ -163,6 +179,7 @@ model Event {
   attendees     Int          @default(0)
   rating        Float?
   published     Boolean      @default(true)
+  culturalStatus String      @default("approved") // pending | approved | rejected. Only matters for cultural events
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
 
@@ -228,7 +245,8 @@ model Booking {
   subtotal    Int                           // qty * tier price BEFORE discount
   discount    Int      @default(0)          // promo code discount applied
   fee         Int                           // legacy buyer fee (now always 0)
-  platformFeeINR Int   @default(0)          // Rhoddo's per-booking commission (host pays, NOT buyer)
+  platformFeeINR Int   @default(0)          // Rhoddo's fee added by this booking (host pays, NOT buyer). See lib/fees.ts
+  freeTicketsUsed Int  @default(0)          // tickets in this booking covered by the host's free allowance
   payoutINR   Int      @default(0)          // what the host actually receives = subtotal - discount - platformFeeINR
   total       Int                           // what the BUYER pays = subtotal - discount  (no convenience fee, ever)
   paymentRef  String?

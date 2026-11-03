@@ -2,6 +2,7 @@ import 'dotenv/config';
 import bcrypt from 'bcryptjs';
 import { prisma } from './db.js';
 import { toJson } from './lib/serialize.js';
+import { FREE_TICKET_ALLOWANCE } from './lib/fees.js';
 
 // Reuse the Sikkim mock content from Phase 1
 
@@ -283,6 +284,7 @@ async function main() {
   await prisma.ticketTier.deleteMany();
   await prisma.event.deleteMany();
   await prisma.venue.deleteMany();
+  await prisma.feePayment.deleteMany();
   await prisma.organizer.deleteMany();
   await prisma.user.deleteMany();
   await prisma.admin.deleteMany();
@@ -321,11 +323,12 @@ async function main() {
       email: orgEmail,
       name: 'Pema Sherpa',
       businessName: 'Elgin Mount Pandim',
-      phone: '+91 98000 11111',
+      phone: '+919800011111',
+      phoneVerified: true,
       passwordHash: await bcrypt.hash(orgPassword, 10),
       status: 'approved',
       approvedAt: new Date(),
-      freeTicketsRemaining: 100,
+      freeTicketsRemaining: FREE_TICKET_ALLOWANCE,
     },
   });
   console.log(`  demo organizer → ${orgEmail} / ${orgPassword}`);

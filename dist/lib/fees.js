@@ -1,53 +1,54 @@
-// Rhoddo platform fee model.
+// Rhoddo pricing, kept deliberately simple for now.
 //
-// USP: NO buyer convenience fee. Hosts pay a flat per-ticket commission,
-// capped as a % of ticket price so premium tickets aren't punished.
-//
-// Cultural / monastery / community events are FREE forever — that's the brand.
-// New organizers get their first 100 tickets free as a launch credit.
-// Keyed by Event.category
-export const FEE_RULES = {
-    cultural: { perTicketINR: 0, capPercent: 0 }, // free forever
-    festival: { perTicketINR: 25, capPercent: 0.04 },
-    music: { perTicketINR: 25, capPercent: 0.04 },
-    food: { perTicketINR: 15, capPercent: 0.03 },
-    resort: { perTicketINR: 15, capPercent: 0.03 },
-    adventure: { perTicketINR: 20, capPercent: 0.03 },
-};
-const DEFAULT_RULE = { perTicketINR: 15, capPercent: 0.03 };
-/**
- * Compute Rhoddo's commission for a single sold ticket at a given price.
- * Returns the per-ticket fee in whole INR, after applying the percentage cap.
- * Free tickets (price = 0) always cost the host 0.
- */
-export function computePerTicketFee(category, ticketPriceINR) {
-    if (ticketPriceINR <= 0)
-        return 0;
-    const rule = FEE_RULES[category] ?? DEFAULT_RULE;
-    if (rule.perTicketINR === 0)
-        return 0;
-    const capped = Math.floor(ticketPriceINR * rule.capPercent);
-    return Math.min(rule.perTicketINR, capped);
+// Buyers never pay Rhoddo a fee. Hosts pay, and only like this:
+//   1. Every host's first 30 paid tickets are free.
+//   2. After that, an event with more than 10 paid tickets costs Rhoddo's fee of
+//      ₹9 for each of its tickets not covered by the free allowance.
+//   3. Events with 10 or fewer paid tickets cost nothing.
+//   4. Cultural events and ₹0 tickets are always free, and don't use the allowance.
+export const FREE_TICKET_ALLOWANCE = 30;
+export const PER_TICKET_FEE_INR = 9;
+export const SMALL_EVENT_MAX_TICKETS = 10;
+/** Categories that never pay a fee or use up a host's free tickets. */
+const ALWAYS_FREE_CATEGORIES = new Set(['cultural']);
+export function isAlwaysFreeCategory(category) {
+    return ALWAYS_FREE_CATEGORIES.has(category);
 }
 /**
- * Compute the platform fee for an entire booking, after promo discount has been
- * applied to the subtotal. Honours the organizer's free-ticket credit: any
- * tickets covered by remaining credit cost the host 0.
+ * Works out what one new booking adds to a host's bill.
  *
- * Returns:
- *   platformFeeINR  — total commission Rhoddo takes from the host
- *   freeTicketsUsed — how many tickets to deduct from the organizer's credit
+ * The fee is calculated for the whole event, then the amount already recorded is
+ * subtracted. So the booking that takes an event past 10 tickets also carries the
+ * catch-up for the earlier tickets, and earlier bookings never change.
  */
 export function computeBookingFee(args) {
-    const { category, ticketPriceINR, qty, organizerFreeRemaining } = args;
-    const perTicket = computePerTicketFee(category, ticketPriceINR);
-    if (perTicket === 0) {
+    const { category, bookingTotalINR, qty, organizerFreeRemaining, history } = args;
+    if (isAlwaysFreeCategory(category) || bookingTotalINR <= 0) {
         return { platformFeeINR: 0, freeTicketsUsed: 0 };
     }
-    const freeUsed = Math.max(0, Math.min(qty, organizerFreeRemaining));
-    const billable = qty - freeUsed;
+    const freeTicketsUsed = Math.max(0, Math.min(qty, organizerFreeRemaining));
+    const eventTickets = history.ticketsSold + qty;
+    if (eventTickets <= SMALL_EVENT_MAX_TICKETS) {
+        return { platformFeeINR: 0, freeTicketsUsed };
+    }
+    const eventFreeTickets = history.freeTicketsUsed + freeTicketsUsed;
+    const eventFeeINR = (eventTickets - eventFreeTickets) * PER_TICKET_FEE_INR;
     return {
-        platformFeeINR: perTicket * billable,
-        freeTicketsUsed: freeUsed,
+        platformFeeINR: Math.max(0, eventFeeINR - history.feesRecordedINR),
+        freeTicketsUsed,
+    };
+}
+/** A host-readable breakdown of what one event has cost so far. */
+export function summariseEventFees(category, history) {
+    const { ticketsSold, freeTicketsUsed, feesRecordedINR } = history;
+    const alwaysFree = isAlwaysFreeCategory(category);
+    const overLimit = !alwaysFree && ticketsSold > SMALL_EVENT_MAX_TICKETS;
+    return {
+        alwaysFree,
+        paidTickets: ticketsSold,
+        freeTicketsUsed,
+        chargedTickets: overLimit ? Math.max(0, ticketsSold - freeTicketsUsed) : 0,
+        feeINR: feesRecordedINR,
+        ticketsUntilFeeApplies: alwaysFree || overLimit ? null : SMALL_EVENT_MAX_TICKETS + 1 - ticketsSold,
     };
 }

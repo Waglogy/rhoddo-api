@@ -29,6 +29,8 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
         });
         if (!tier || tier.eventId !== eventId)
             throw notFound('Tier not found for this event');
+        if (!tier.event.published)
+            throw notFound('Event not found');
         if (tier.capacity - tier.sold < qty)
             throw conflict('Not enough tickets left');
         const event = tier.event;
@@ -63,28 +65,39 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
             promoRecord = { id: promo.id };
         }
         const total = Math.max(0, subtotal - discount); // buyer pays this, NO convenience fee
-        const effectivePerTicket = qty > 0 ? Math.floor(total / qty) : 0;
-        // ---------- Platform fee (host pays Rhoddo) ----------
-        // Look up the organizer if the venue is host-owned, to honour their free credit.
-        let organizerFreeRemaining = 0;
-        let organizerId = event.venue.organizerId;
-        if (organizerId) {
-            const org = await prisma.organizer.findUnique({
-                where: { id: organizerId },
-                select: { freeTicketsRemaining: true },
-            });
-            organizerFreeRemaining = org?.freeTicketsRemaining ?? 0;
-        }
-        const { platformFeeINR, freeTicketsUsed } = computeBookingFee({
-            category: event.category,
-            ticketPriceINR: effectivePerTicket,
-            qty,
-            organizerFreeRemaining,
-        });
-        const payoutINR = Math.max(0, total - platformFeeINR);
-        const orderNo = `TSH-${eventId.slice(0, 4).toUpperCase()}-${Date.now().toString().slice(-6)}`;
+        const organizerId = event.venue.organizerId;
+        const orderNo = `TSH-${eventId.slice(0, 4).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`;
         // Transaction: create booking + tickets + increment sold + decrement free credit + bump promo
         const booking = await prisma.$transaction(async (tx) => {
+            // ---------- Platform fee (host pays Rhoddo) ----------
+            // Venues with no host (run by Rhoddo itself) have nobody to bill.
+            let platformFeeINR = 0;
+            let freeTicketsUsed = 0;
+            if (organizerId) {
+                // One booking at a time per host, so simultaneous sales can't spend the
+                // same free ticket or miss the moment an event passes 10 tickets.
+                await tx.$queryRaw `SELECT id FROM "Organizer" WHERE id = ${organizerId} FOR UPDATE`;
+                const org = await tx.organizer.findUnique({
+                    where: { id: organizerId },
+                    select: { freeTicketsRemaining: true },
+                });
+                const sold = await tx.booking.aggregate({
+                    where: { eventId, status: 'confirmed', total: { gt: 0 } },
+                    _sum: { qty: true, freeTicketsUsed: true, platformFeeINR: true },
+                });
+                ({ platformFeeINR, freeTicketsUsed } = computeBookingFee({
+                    category: event.category,
+                    bookingTotalINR: total,
+                    qty,
+                    organizerFreeRemaining: org?.freeTicketsRemaining ?? 0,
+                    history: {
+                        ticketsSold: sold._sum.qty ?? 0,
+                        freeTicketsUsed: sold._sum.freeTicketsUsed ?? 0,
+                        feesRecordedINR: sold._sum.platformFeeINR ?? 0,
+                    },
+                }));
+            }
+            const payoutINR = Math.max(0, total - platformFeeINR);
             const b = await tx.booking.create({
                 data: {
                     orderNo,
@@ -93,6 +106,7 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
                     discount,
                     fee: 0, // legacy buyer fee — always 0
                     platformFeeINR,
+                    freeTicketsUsed,
                     payoutINR,
                     total,
                     paymentRef,

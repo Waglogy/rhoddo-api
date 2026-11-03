@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import { badRequest } from '../lib/errors.js';
-import { isValidExpoPushToken } from '../lib/push.js';
+import { isValidExpoPushToken, sendPushToUser } from '../lib/push.js';
 import { parsePrefs, sanitize } from '../lib/notifPrefs.js';
 export const meRouter = Router();
 // Public router for account deletion — no auth required.
@@ -49,6 +49,8 @@ meRouter.get('/', async (req, res, next) => {
                 id: true,
                 email: true,
                 name: true,
+                gender: true,
+                avatar: true,
                 phone: true,
                 avatarUrl: true,
                 emailVerified: true,
@@ -67,6 +69,7 @@ meRouter.get('/', async (req, res, next) => {
 meRouter.patch('/', async (req, res, next) => {
     try {
         const body = req.body ?? {};
+        const VALID_AVATARS = ['boy1', 'boy2', 'boy3', 'girl1', 'girl2', 'girl3'];
         const data = {};
         if (body.name !== undefined) {
             if (typeof body.name !== 'string')
@@ -77,6 +80,25 @@ meRouter.patch('/', async (req, res, next) => {
             if (trimmed.length > 80)
                 throw badRequest('name is too long');
             data.name = trimmed;
+        }
+        if (body.gender !== undefined) {
+            if (typeof body.gender !== 'string')
+                throw badRequest('gender must be a string');
+            const g = body.gender.toLowerCase();
+            if (g !== 'male' && g !== 'female')
+                throw badRequest('gender must be "male" or "female"');
+            data.gender = g;
+        }
+        if (body.avatar !== undefined) {
+            if (body.avatar === null || body.avatar === '') {
+                data.avatar = null;
+            }
+            else if (typeof body.avatar !== 'string' || !VALID_AVATARS.includes(body.avatar)) {
+                throw badRequest(`avatar must be one of: ${VALID_AVATARS.join(', ')}`);
+            }
+            else {
+                data.avatar = body.avatar;
+            }
         }
         if (body.email !== undefined) {
             if (typeof body.email !== 'string')
@@ -113,6 +135,10 @@ meRouter.patch('/', async (req, res, next) => {
         if (Object.keys(data).length === 0) {
             throw badRequest('Nothing to update');
         }
+        // Check if this is a first-time profile setup (name changing from default).
+        const prev = data.name
+            ? await prisma.user.findUnique({ where: { id: req.auth.sub }, select: { name: true } })
+            : null;
         const user = await prisma.user.update({
             where: { id: req.auth.sub },
             data,
@@ -120,12 +146,24 @@ meRouter.patch('/', async (req, res, next) => {
                 id: true,
                 email: true,
                 name: true,
+                gender: true,
+                avatar: true,
                 phone: true,
                 avatarUrl: true,
                 emailVerified: true,
                 phoneVerified: true,
             },
         });
+        // Send welcome notification once the user has set their real name.
+        if (prev && prev.name === 'Traveller' && user.name !== 'Traveller') {
+            sendPushToUser({
+                userId: user.id,
+                kind: 'nudge',
+                title: `Welcome to Rhoddo, ${user.name}!`,
+                body: 'Discover festivals, events, and experiences across Sikkim - all in one place. Explore the festival calendar to get started!',
+                data: { route: '/(tabs)/home' },
+            }).catch(() => { });
+        }
         res.json({ user });
     }
     catch (err) {

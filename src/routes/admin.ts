@@ -1,3 +1,4 @@
+import { onlySent } from '../lib/onlySent.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import multer from 'multer';
@@ -6,6 +7,8 @@ import fs from 'fs';
 import { prisma } from '../db.js';
 import { requireAdmin } from '../middleware/auth.js';
 import { badRequest, notFound } from '../lib/errors.js';
+import { syncEventTiers } from '../lib/eventRules.js';
+import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
 import {
   serializeEvent,
   serializeVenue,
@@ -69,13 +72,18 @@ adminRouter.get('/stats', async (_req, res, next) => {
         prisma.organizer.count(),
         prisma.organizer.count({ where: { status: 'pending' } }),
         prisma.booking.aggregate({
-          _sum: { total: true, platformFeeINR: true, payoutINR: true },
+          where: { status: 'confirmed' },
+          _sum: { total: true, platformFeeINR: true },
         }),
       ]);
 
     const upcomingEvents = await prisma.event.count({
       where: { date: { gte: new Date() }, published: true },
     });
+
+    // Rhoddo-run venues have no fees, so these totals only cover hosts.
+    const paid = await prisma.feePayment.aggregate({ _sum: { amountINR: true } });
+    const feesPaidINR = paid._sum.amountINR ?? 0;
 
     const recentBookings = await prisma.booking.findMany({
       take: 5,
@@ -97,7 +105,9 @@ adminRouter.get('/stats', async (_req, res, next) => {
         upcomingEvents,
         revenueINR: agg._sum.total ?? 0,
         platformFeeINR: agg._sum.platformFeeINR ?? 0,
-        payoutINR: agg._sum.payoutINR ?? 0,
+        feesPaidINR,
+        feesDueINR: Math.max(0, (agg._sum.platformFeeINR ?? 0) - feesPaidINR),
+        payoutINR: (agg._sum.total ?? 0) - (agg._sum.platformFeeINR ?? 0),
       },
       recentBookings: recentBookings.map(serializeBooking),
     });
@@ -153,7 +163,7 @@ adminRouter.put('/venues/:id', async (req, res, next) => {
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const venue = await prisma.venue.update({
       where: { id: String(req.params.id) },
-      data: parsed.data,
+      data: onlySent(parsed.data, req.body),
     });
     res.json({ venue: serializeVenue(venue) });
   } catch (err) {
@@ -244,11 +254,23 @@ adminRouter.get('/events/:id', async (req, res, next) => {
   }
 });
 
+const HOST_NOT_APPROVED = "This host isn't approved yet, so their event can't be published";
+
+/** False when a venue belongs to a host who isn't approved. Rhoddo's own venues are fine. */
+async function venueHostApproved(venueId: string): Promise<boolean> {
+  const venue = await prisma.venue.findUnique({
+    where: { id: venueId },
+    select: { organizer: { select: { status: true } } },
+  });
+  return !venue?.organizer || venue.organizer.status === 'approved';
+}
+
 adminRouter.post('/events', async (req, res, next) => {
   try {
     const parsed = eventSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const d = parsed.data;
+    if (d.published && !(await venueHostApproved(d.venueId))) throw badRequest(HOST_NOT_APPROVED);
 
     const event = await prisma.event.create({
       data: {
@@ -289,7 +311,16 @@ adminRouter.put('/events/:id', async (req, res, next) => {
   try {
     const parsed = eventSchema.partial().safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
-    const d = parsed.data;
+    const d = onlySent(parsed.data, req.body);
+
+    const existing = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
+    if (!existing) throw notFound('Event not found');
+    if (
+      (d.published ?? existing.published) &&
+      !(await venueHostApproved(d.venueId ?? existing.venueId))
+    ) {
+      throw badRequest(HOST_NOT_APPROVED);
+    }
 
     // Basic fields update
     const event = await prisma.$transaction(async (tx) => {
@@ -299,6 +330,8 @@ adminRouter.put('/events/:id', async (req, res, next) => {
           ...(d.title !== undefined && { title: d.title }),
           ...(d.tagline !== undefined && { tagline: d.tagline }),
           ...(d.category !== undefined && { category: d.category }),
+          // An admin's own edit counts as approval.
+          culturalStatus: 'approved',
           ...(d.district !== undefined && { district: d.district }),
           ...(d.date !== undefined && { date: new Date(d.date) }),
           ...(d.endDate !== undefined && { endDate: d.endDate ? new Date(d.endDate) : null }),
@@ -314,19 +347,7 @@ adminRouter.put('/events/:id', async (req, res, next) => {
         },
       });
 
-      // If tiers were provided, replace them wholesale
-      if (d.tiers) {
-        await tx.ticketTier.deleteMany({ where: { eventId: updated.id } });
-        await tx.ticketTier.createMany({
-          data: d.tiers.map((t) => ({
-            name: t.name,
-            priceINR: t.priceINR,
-            perks: toJson(t.perks),
-            capacity: t.capacity,
-            eventId: updated.id,
-          })),
-        });
-      }
+      if (d.tiers) await syncEventTiers(tx, updated.id, d.tiers);
 
       return tx.event.findUnique({
         where: { id: updated.id },
@@ -359,9 +380,48 @@ adminRouter.patch('/events/:id/publish', async (req, res, next) => {
   try {
     const parsed = publishSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('published must be a boolean');
+    const current = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
+    if (!current) throw notFound('Event not found');
+    if (
+      parsed.data.published &&
+      current.category === 'cultural' &&
+      current.culturalStatus !== 'approved'
+    ) {
+      throw badRequest('Approve this cultural event before publishing it');
+    }
+    if (parsed.data.published && !(await venueHostApproved(current.venueId))) {
+      throw badRequest(HOST_NOT_APPROVED);
+    }
     const event = await prisma.event.update({
       where: { id: String(req.params.id) },
       data: { published: parsed.data.published },
+      include: { tiers: true, venue: true },
+    });
+    res.json({ event: serializeEvent(event) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Approving also publishes the event, unless its host is still waiting for
+// approval. Then it stays a draft until the host publishes it. Rejecting keeps it off the app until the
+// host changes the category or edits and resubmits it.
+const culturalReviewSchema = z.object({ decision: z.enum(['approved', 'rejected']) });
+
+adminRouter.put('/events/:id/cultural-review', async (req, res, next) => {
+  try {
+    const parsed = culturalReviewSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('Decision must be approved or rejected');
+    const current = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
+    if (!current) throw notFound('Event not found');
+    if (current.category !== 'cultural') throw badRequest('This is not a cultural event');
+    const approved = parsed.data.decision === 'approved';
+    const event = await prisma.event.update({
+      where: { id: current.id },
+      data: {
+        culturalStatus: parsed.data.decision,
+        published: approved && (await venueHostApproved(current.venueId)),
+      },
       include: { tiers: true, venue: true },
     });
     res.json({ event: serializeEvent(event) });
@@ -394,18 +454,26 @@ adminRouter.get('/organizers', async (_req, res, next) => {
   try {
     const organizers = await prisma.organizer.findMany({
       orderBy: { createdAt: 'desc' },
-      include: { _count: { select: { venues: true } } },
+      include: {
+        _count: { select: { venues: true } },
+        feePayments: { orderBy: { paidAt: 'desc' }, take: 5 },
+      },
     });
+    // What each host has sold and owes, for billing them manually.
+    const balances = await Promise.all(organizers.map((o) => getHostFeeBalance(o.id)));
     res.json({
-      organizers: organizers.map((o) => ({
+      organizers: organizers.map((o, i) => ({
         id: o.id,
         email: o.email,
         name: o.name,
         businessName: o.businessName,
         phone: o.phone,
+        phoneVerified: o.phoneVerified,
         status: o.status,
         freeTicketsRemaining: o.freeTicketsRemaining,
         venueCount: o._count.venues,
+        ...balances[i],
+        recentFeePayments: o.feePayments.map(serializeFeePayment),
         createdAt: o.createdAt.toISOString(),
         approvedAt: o.approvedAt?.toISOString() ?? null,
       })),
@@ -419,13 +487,84 @@ const statusSchema = z.object({
   status: z.enum(['pending', 'approved', 'suspended']),
 });
 
+const feePaymentSchema = z.object({
+  amountINR: z.number().int().min(1, 'Enter an amount of at least ₹1'),
+  note: z.string().trim().max(200).optional(),
+});
+
+adminRouter.post('/organizers/:id/fee-payments', async (req, res, next) => {
+  try {
+    const parsed = feePaymentSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid amount');
+    const organizerId = String(req.params.id);
+
+    const payment = await prisma.$transaction(async (tx) => {
+      // One at a time per host, so a double click can't record a payment twice.
+      const rows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Organizer" WHERE id = ${organizerId} FOR UPDATE`;
+      if (rows.length === 0) throw notFound('Host not found');
+
+      const { dueINR } = await getHostFeeBalance(organizerId, tx);
+      if (parsed.data.amountINR > dueINR) {
+        throw badRequest(`This host only owes ₹${dueINR}`);
+      }
+      return tx.feePayment.create({
+        data: {
+          organizerId,
+          amountINR: parsed.data.amountINR,
+          note: parsed.data.note || null,
+          recordedBy: req.auth!.sub,
+        },
+      });
+    });
+    res.status(201).json({ payment: serializeFeePayment(payment) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// For correcting a payment recorded by mistake.
+adminRouter.delete('/fee-payments/:id', async (req, res, next) => {
+  try {
+    const existing = await prisma.feePayment.findUnique({ where: { id: String(req.params.id) } });
+    if (!existing) throw notFound('Payment not found');
+    await prisma.feePayment.delete({ where: { id: existing.id } });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// For when an admin has confirmed the number themselves, such as by calling the host.
+adminRouter.put('/organizers/:id/phone-verified', async (req, res, next) => {
+  try {
+    const current = await prisma.organizer.findUnique({ where: { id: String(req.params.id) } });
+    if (!current) throw notFound('Host not found');
+    if (!current.phone) throw badRequest('This host has no phone number');
+    const organizer = await prisma.organizer.update({
+      where: { id: current.id },
+      data: { phoneVerified: true },
+    });
+    res.json({ organizer: { id: organizer.id, phoneVerified: organizer.phoneVerified } });
+  } catch (err) {
+    next(err);
+  }
+});
+
 adminRouter.put('/organizers/:id/status', async (req, res, next) => {
   try {
     const parsed = statusSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Invalid status');
     const { status } = parsed.data;
+
+    const current = await prisma.organizer.findUnique({ where: { id: String(req.params.id) } });
+    if (!current) throw notFound('Host not found');
+    if (status === 'approved' && !current.phoneVerified) {
+      throw badRequest("Verify the host's phone number before approving");
+    }
+
     const organizer = await prisma.organizer.update({
-      where: { id: String(req.params.id) },
+      where: { id: current.id },
       data: {
         status,
         ...(status === 'approved' && { approvedAt: new Date() }),

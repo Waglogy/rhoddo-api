@@ -32,6 +32,7 @@ export function serializeEvent(e) {
         attendees: e.attendees,
         rating: e.rating,
         published: e.published,
+        culturalStatus: e.culturalStatus,
         tiers: (e.tiers ?? []).map((t) => ({
             id: t.id,
             name: t.name,

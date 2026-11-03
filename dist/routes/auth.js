@@ -5,9 +5,9 @@ import { OAuth2Client } from 'google-auth-library';
 import { prisma } from '../db.js';
 import { signToken } from '../lib/jwt.js';
 import { badRequest, conflict, unauthorized, HttpError } from '../lib/errors.js';
-import { sendOtpViaFast2Sms } from '../lib/fast2sms.js';
 import { sendPushToUser } from '../lib/push.js';
-import { OTP_MAX_ATTEMPTS, OTP_RESEND_COOLDOWN_SECONDS, OTP_TTL_SECONDS, compareOtp, generateOtpCode, hashOtp, normaliseIndianPhone, toE164India, } from '../lib/otp.js';
+import { OTP_TTL_SECONDS } from '../lib/otp.js';
+import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp } from '../lib/phoneOtp.js';
 export const authRouter = Router();
 // Welcome notification for new signups — fire-and-forget
 function sendWelcomeNotification(userId, name) {
@@ -47,7 +47,7 @@ authRouter.post('/register', async (req, res, next) => {
         const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
         res.status(201).json({
             token,
-            user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+            user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
         });
     }
     catch (err) {
@@ -69,35 +69,7 @@ authRouter.post('/login', async (req, res, next) => {
         const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
         res.json({
             token,
-            user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
-        });
-    }
-    catch (err) {
-        next(err);
-    }
-});
-authRouter.post('/admin/register', async (req, res, next) => {
-    try {
-        const schema = z.object({
-            email: z.string().email(),
-            password: z.string().min(6),
-            name: z.string().optional(),
-        });
-        const parsed = schema.safeParse(req.body);
-        if (!parsed.success)
-            throw badRequest('Email and password (min 6 chars) required');
-        const { email, password, name } = parsed.data;
-        const existing = await prisma.admin.findUnique({ where: { email } });
-        if (existing)
-            throw conflict('Admin with this email already exists');
-        const passwordHash = await bcrypt.hash(password, 10);
-        const admin = await prisma.admin.create({
-            data: { email, passwordHash, name: name ?? 'Admin', role: 'superadmin' },
-        });
-        const token = signToken({ sub: admin.id, type: 'admin', email: admin.email });
-        res.status(201).json({
-            token,
-            admin: { id: admin.id, email: admin.email, name: admin.name, role: admin.role },
+            user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
         });
     }
     catch (err) {
@@ -195,7 +167,11 @@ authRouter.post('/google', async (req, res, next) => {
                     emailVerified,
                 },
             });
-            sendWelcomeNotification(user.id, user.name);
+            // Only send welcome notification if Google gave us a real name.
+            // If name fell back to "Traveller", PATCH /me will send it after profile setup.
+            if (user.name !== 'Traveller') {
+                sendWelcomeNotification(user.id, user.name);
+            }
         }
         const token = signToken({
             sub: user.id,
@@ -204,7 +180,7 @@ authRouter.post('/google', async (req, res, next) => {
         });
         res.json({
             token,
-            user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+            user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
         });
     }
     catch (err) {
@@ -224,38 +200,8 @@ authRouter.post('/otp/request', async (req, res, next) => {
         const parsed = otpRequestSchema.safeParse(req.body);
         if (!parsed.success)
             throw badRequest('Phone required');
-        const core = normaliseIndianPhone(parsed.data.phone);
-        if (!core)
-            throw badRequest('Enter a valid 10-digit Indian mobile number');
-        const phoneE164 = toE164India(core);
-        // Cooldown: don't re-send if the most recent request is <45s old.
-        const last = await prisma.otpRequest.findFirst({
-            where: { phone: phoneE164 },
-            orderBy: { createdAt: 'desc' },
-        });
-        if (last) {
-            const ageSec = (Date.now() - last.createdAt.getTime()) / 1000;
-            if (ageSec < OTP_RESEND_COOLDOWN_SECONDS) {
-                throw new HttpError(429, `Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - ageSec)}s before requesting another code`);
-            }
-        }
-        const code = generateOtpCode();
-        if (process.env.NODE_ENV !== 'production') {
-            console.log(`[otp:dev] 📱 ${phoneE164} → code: ${code}`);
-        }
-        const codeHash = await hashOtp(code);
-        const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000);
-        await prisma.otpRequest.create({
-            data: { phone: phoneE164, codeHash, expiresAt },
-        });
-        try {
-            // Fast2SMS DLT expects the 10-digit number (no country code).
-            await sendOtpViaFast2Sms({ phone: core, code });
-        }
-        catch (e) {
-            console.error('[otp:send-failed]', e?.message || e);
-            throw new HttpError(502, 'Could not send OTP. Try again shortly.');
-        }
+        const phoneE164 = parseIndianPhone(parsed.data.phone);
+        await sendPhoneOtp(phoneE164);
         res.json({
             ok: true,
             phone: phoneE164,
@@ -272,34 +218,8 @@ authRouter.post('/otp/verify', async (req, res, next) => {
         if (!parsed.success) {
             throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
         }
-        const core = normaliseIndianPhone(parsed.data.phone);
-        if (!core)
-            throw badRequest('Enter a valid 10-digit Indian mobile number');
-        const phoneE164 = toE164India(core);
-        const otp = await prisma.otpRequest.findFirst({
-            where: { phone: phoneE164, consumed: false },
-            orderBy: { createdAt: 'desc' },
-        });
-        if (!otp)
-            throw badRequest('No active code — request a new one');
-        if (otp.expiresAt.getTime() < Date.now()) {
-            throw badRequest('Code expired — request a new one');
-        }
-        if (otp.attempts >= OTP_MAX_ATTEMPTS) {
-            throw new HttpError(429, 'Too many attempts — request a new code');
-        }
-        const ok = await compareOtp(parsed.data.code, otp.codeHash);
-        if (!ok) {
-            await prisma.otpRequest.update({
-                where: { id: otp.id },
-                data: { attempts: { increment: 1 } },
-            });
-            throw unauthorized('Incorrect code');
-        }
-        await prisma.otpRequest.update({
-            where: { id: otp.id },
-            data: { consumed: true },
-        });
+        const phoneE164 = parseIndianPhone(parsed.data.phone);
+        await verifyPhoneOtp(phoneE164, parsed.data.code);
         // Upsert user by canonical phone.
         let isNewUser = false;
         let user = await prisma.user.findUnique({ where: { phone: phoneE164 } });
@@ -312,7 +232,8 @@ authRouter.post('/otp/verify', async (req, res, next) => {
                 },
             });
             isNewUser = true;
-            sendWelcomeNotification(user.id, user.name);
+            // Welcome notification is sent after the user completes their profile
+            // (see PATCH /me) so we greet them by their chosen name, not "Traveller".
         }
         else if (!user.phoneVerified) {
             user = await prisma.user.update({
@@ -327,7 +248,7 @@ authRouter.post('/otp/verify', async (req, res, next) => {
         });
         res.json({
             token,
-            user: { id: user.id, email: user.email, name: user.name, phone: user.phone },
+            user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
             isNewUser,
         });
     }
@@ -341,7 +262,7 @@ const organizerRegisterSchema = z.object({
     name: z.string().min(1).max(80), // contact person
     businessName: z.string().min(1).max(120),
     password: z.string().min(8).max(100),
-    phone: z.string().optional(),
+    phone: z.string().min(1, 'Mobile number is required'),
 });
 authRouter.post('/organizer/register', async (req, res, next) => {
     try {
@@ -349,7 +270,8 @@ authRouter.post('/organizer/register', async (req, res, next) => {
         if (!parsed.success) {
             throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
         }
-        const { email, name, businessName, password, phone } = parsed.data;
+        const { email, name, businessName, password } = parsed.data;
+        const phone = parseIndianPhone(parsed.data.phone);
         const existing = await prisma.organizer.findUnique({ where: { email } });
         if (existing)
             throw conflict('An account with this email already exists');
@@ -370,6 +292,7 @@ authRouter.post('/organizer/register', async (req, res, next) => {
                 name: organizer.name,
                 businessName: organizer.businessName,
                 phone: organizer.phone,
+                phoneVerified: organizer.phoneVerified,
                 status: organizer.status,
                 freeTicketsRemaining: organizer.freeTicketsRemaining,
             },
@@ -407,6 +330,7 @@ authRouter.post('/organizer/login', async (req, res, next) => {
                 name: organizer.name,
                 businessName: organizer.businessName,
                 phone: organizer.phone,
+                phoneVerified: organizer.phoneVerified,
                 status: organizer.status,
                 freeTicketsRemaining: organizer.freeTicketsRemaining,
             },
