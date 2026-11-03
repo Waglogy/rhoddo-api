@@ -1,4 +1,5 @@
 import { onlySent } from '../lib/onlySent.js';
+import { assertCategoryAllowed } from '../lib/categories.js';
 import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
 import { RazorpayKeysRejected, checkKeys } from '../lib/razorpay.js';
 import { encryptSecret } from '../lib/secretBox.js';
@@ -466,7 +467,7 @@ const tierInputSchema = z.object({
 const eventSchema = z.object({
   title: z.string().min(1),
   tagline: z.string().min(1),
-  category: z.enum(['music', 'food', 'cultural', 'resort', 'adventure', 'festival']),
+  category: z.string().min(1, 'Please choose a category'),
   district: z.string().min(1),
   date: z.string(),
   endDate: z.string().optional(),
@@ -575,6 +576,7 @@ organizerRouter.post('/events', async (req, res, next) => {
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const d = parsed.data;
     await assertVenueOwned(org.id, d.venueId);
+    await assertCategoryAllowed(d.category);
     const needsCulturalReview = d.category === 'cultural';
     const goesLive = !needsCulturalReview && org.status === 'approved' && d.published;
     if (goesLive) assertCanSell(org, d.tiers);
@@ -680,6 +682,7 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
     if (d.venueId) await assertVenueOwned(org.id, d.venueId);
 
     const category = d.category ?? current.category;
+    await assertCategoryAllowed(category, current.category);
     if (category !== current.category && (await confirmedBookingCount(current.id)) > 0) {
       throw conflict("The category can't change once tickets have been sold");
     }

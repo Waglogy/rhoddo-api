@@ -125,6 +125,23 @@ model Organizer {
   feePayments   FeePayment[]
 }
 
+// What events are grouped by. Events store the key, which never changes.
+model Category {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  label     String
+  subtitle  String
+  image     String?                       // empty = the app's built-in artwork
+  icon      String   @default("sparkles")
+  tint      String   @default("#D1364B")
+  position  Int      @default(0)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([active, position])
+}
+
 // A slide at the top of the app's home screen, managed by admins.
 model PromoSlide {
   id        String    @id @default(cuid())

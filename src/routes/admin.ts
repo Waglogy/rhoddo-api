@@ -1,4 +1,5 @@
 import { onlySent } from '../lib/onlySent.js';
+import { PROTECTED_CATEGORY, assertCategoryAllowed, newCategoryKey } from '../lib/categories.js';
 import { assertPhoneFreeForHost } from '../lib/phoneOtp.js';
 import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
 import { Router } from 'express';
@@ -8,7 +9,7 @@ import path from 'path';
 import fs from 'fs';
 import { prisma } from '../db.js';
 import { requireAdmin } from '../middleware/auth.js';
-import { badRequest, notFound } from '../lib/errors.js';
+import { badRequest, notFound, conflict } from '../lib/errors.js';
 import { syncEventTiers } from '../lib/eventRules.js';
 import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
 import {
@@ -195,7 +196,7 @@ const tierInputSchema = z.object({
 const eventSchema = z.object({
   title: z.string().min(1),
   tagline: z.string().min(1),
-  category: z.enum(['music', 'food', 'cultural', 'resort', 'adventure', 'festival']),
+  category: z.string().min(1, 'Please choose a category'),
   district: z.string().min(1),
   date: z.string(), // ISO
   endDate: z.string().optional(),
@@ -272,6 +273,7 @@ adminRouter.post('/events', async (req, res, next) => {
     const parsed = eventSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const d = parsed.data;
+    await assertCategoryAllowed(d.category);
     if (d.published && !(await venueHostApproved(d.venueId))) throw badRequest(HOST_NOT_APPROVED);
 
     const event = await prisma.event.create({
@@ -317,6 +319,7 @@ adminRouter.put('/events/:id', async (req, res, next) => {
 
     const existing = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
     if (!existing) throw notFound('Event not found');
+    if (d.category !== undefined) await assertCategoryAllowed(d.category, existing.category);
     if (
       (d.published ?? existing.published) &&
       !(await venueHostApproved(d.venueId ?? existing.venueId))
@@ -447,6 +450,121 @@ adminRouter.put('/events/:id/cultural-review', async (req, res, next) => {
       include: { tiers: true, venue: true },
     });
     res.json({ event: serializeEvent(event) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- Categories ----------
+
+const categoryFields = {
+  label: z.string().trim().min(1, 'Name is required').max(30, 'Keep the name to 30 characters'),
+  subtitle: z.string().trim().min(1, 'Subtitle is required').max(30, 'Keep the subtitle to 30 characters'),
+  icon: z.string().trim().regex(/^[a-z-]{1,40}$/, 'Invalid icon'),
+  tint: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Invalid colour'),
+};
+
+const newCategorySchema = z.object({
+  ...categoryFields,
+  image: z.string().url('Please upload an image'),
+});
+
+const updateCategorySchema = z
+  .object({ ...categoryFields, image: z.string().url(), active: z.boolean() })
+  .partial();
+
+adminRouter.get('/categories', async (_req, res, next) => {
+  try {
+    const [categories, counts] = await Promise.all([
+      prisma.category.findMany({ orderBy: { position: 'asc' } }),
+      prisma.event.groupBy({ by: ['category'], _count: true }),
+    ]);
+    const eventCount = new Map(counts.map((c) => [c.category, c._count]));
+    res.json({
+      categories: categories.map((c) => ({
+        id: c.id,
+        key: c.key,
+        label: c.label,
+        subtitle: c.subtitle,
+        image: publicImageUrl(c.image) ?? null,
+        icon: c.icon,
+        tint: c.tint,
+        active: c.active,
+        eventCount: eventCount.get(c.key) ?? 0,
+        protected: c.key === PROTECTED_CATEGORY,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/categories', async (req, res, next) => {
+  try {
+    const parsed = newCategorySchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
+    const last = await prisma.category.aggregate({ _max: { position: true } });
+    const category = await prisma.category.create({
+      data: {
+        ...parsed.data,
+        key: await newCategoryKey(parsed.data.label),
+        position: (last._max.position ?? -1) + 1,
+      },
+    });
+    res.status(201).json({ category });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const categoryOrderSchema = z.object({ ids: z.array(z.string()).min(1).max(100) });
+
+// Declared before /categories/:id so "order" isn't read as an id.
+adminRouter.put('/categories/order', async (req, res, next) => {
+  try {
+    const parsed = categoryOrderSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('Invalid order');
+    await prisma.$transaction(
+      parsed.data.ids.map((id, position) =>
+        prisma.category.updateMany({ where: { id }, data: { position } }),
+      ),
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/categories/:id', async (req, res, next) => {
+  try {
+    const parsed = updateCategorySchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
+    const current = await prisma.category.findUnique({ where: { id: String(req.params.id) } });
+    if (!current) throw notFound('Category not found');
+    const d = onlySent(parsed.data, req.body);
+    if (current.key === PROTECTED_CATEGORY && d.active === false) {
+      throw badRequest('Cultural events have special rules, so this category always stays on');
+    }
+    const category = await prisma.category.update({ where: { id: current.id }, data: d });
+    res.json({ category });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/categories/:id', async (req, res, next) => {
+  try {
+    const current = await prisma.category.findUnique({ where: { id: String(req.params.id) } });
+    if (!current) throw notFound('Category not found');
+    if (current.key === PROTECTED_CATEGORY) {
+      throw badRequest('Cultural events have special rules, so this category can\'t be deleted');
+    }
+    const events = await prisma.event.count({ where: { category: current.key } });
+    if (events > 0) {
+      throw conflict(`${events} event${events === 1 ? ' uses' : 's use'} this category, so it can't be deleted. Hide it instead.`);
+    }
+    await prisma.category.delete({ where: { id: current.id } });
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }

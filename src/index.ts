@@ -12,6 +12,8 @@ import { adminRouter } from './routes/admin.js';
 import { organizerRouter } from './routes/organizer.js';
 import { paymentsRouter } from './routes/payments.js';
 import { promosRouter } from './routes/promos.js';
+import { categoriesRouter } from './routes/categories.js';
+import { ensureDefaultCategories } from './lib/categories.js';
 import { startPaymentSweep } from './lib/payments.js';
 import { ticketsRouter } from './routes/tickets.js';
 import { meRouter, mePublicRouter } from './routes/me.js';
@@ -74,6 +76,7 @@ app.use('/venues', venuesRouter);
 app.use('/bookings', bookingsRouter);
 app.use('/payments', paymentsRouter);
 app.use('/promos', promosRouter);
+app.use('/categories', categoriesRouter);
 app.use('/admin', adminRouter);
 app.use('/organizer', organizerRouter);
 app.use('/tickets', ticketsRouter);
@@ -104,6 +107,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 
 const PORT = Number(process.env.PORT || 4001);
 startPaymentSweep();
+ensureDefaultCategories().catch((err) => console.error('[categories] setup failed', err));
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Rhoddo backend listening on http://localhost:${PORT}`);
