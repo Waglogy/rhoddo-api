@@ -2,8 +2,26 @@ import { Router } from 'express';
 import { prisma } from '../db.js';
 import { serializeEvent } from '../lib/serialize.js';
 import { notFound } from '../lib/errors.js';
+import { eventHasEnded } from '../lib/eventRules.js';
 
 export const eventsRouter = Router();
+
+/**
+ * Events an admin chose to show first, then the rest by date, then past events.
+ * Expects events already sorted by date. Past events never hold the top spot.
+ */
+function sortForDisplay<T extends { date: Date; endDate: Date | null; showFirstRank: number | null }>(events: T[]): T[] {
+  const group = (e: T) => (eventHasEnded(e.date, e.endDate) ? 2 : e.showFirstRank !== null ? 0 : 1);
+  return events
+    .map((e, index) => ({ e, index }))
+    .sort(
+      (a, b) =>
+        group(a.e) - group(b.e) ||
+        (b.e.showFirstRank ?? 0) - (a.e.showFirstRank ?? 0) ||
+        a.index - b.index,
+    )
+    .map(({ e }) => e);
+}
 
 // GET /events — list with optional filters
 eventsRouter.get('/', async (req, res, next) => {
@@ -36,7 +54,7 @@ eventsRouter.get('/', async (req, res, next) => {
       orderBy: { date: 'asc' },
     });
     res.json({
-      events: events.map((e) => {
+      events: sortForDisplay(events).map((e) => {
         const booked = e.bookings.reduce((sum, b) => sum + b.qty, 0);
         return serializeEvent({ ...e, attendees: booked });
       }),
@@ -51,6 +69,7 @@ eventsRouter.get('/featured', async (_req, res, next) => {
   try {
     const event = await prisma.event.findFirst({
       where: { published: true, date: { gte: new Date() } },
+      orderBy: [{ showFirstRank: { sort: 'desc', nulls: 'last' } }, { date: 'asc' }],
       include: {
         tiers: true,
         venue: true,
@@ -59,7 +78,6 @@ eventsRouter.get('/featured', async (_req, res, next) => {
           select: { qty: true },
         },
       },
-      orderBy: { date: 'asc' },
     });
     if (!event) {
       res.json({ event: null });

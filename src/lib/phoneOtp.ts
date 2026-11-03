@@ -1,7 +1,7 @@
 // Sending and checking phone OTPs. Shared by buyer login and host verification.
 
 import { prisma } from '../db.js';
-import { badRequest, unauthorized, HttpError } from './errors.js';
+import { badRequest, conflict, unauthorized, HttpError } from './errors.js';
 import { sendOtpViaFast2Sms } from './fast2sms.js';
 import {
   OTP_DEV_BYPASS,
@@ -20,6 +20,15 @@ export function parseIndianPhone(raw: string): string {
   const core = normaliseIndianPhone(raw);
   if (!core) throw badRequest('Enter a valid 10-digit Indian mobile number');
   return toE164India(core);
+}
+
+/** One mobile number, one host account. Phone sign-in in the app depends on this. */
+export async function assertPhoneFreeForHost(phone: string, ownOrganizerId?: string): Promise<void> {
+  const other = await prisma.organizer.findFirst({
+    where: { phone, ...(ownOrganizerId && { id: { not: ownOrganizerId } }) },
+    select: { id: true },
+  });
+  if (other) throw conflict('This mobile number is already used by another host account');
 }
 
 export async function sendPhoneOtp(phoneE164: string): Promise<void> {

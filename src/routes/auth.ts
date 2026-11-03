@@ -7,7 +7,8 @@ import { signToken } from '../lib/jwt.js';
 import { badRequest, conflict, unauthorized, HttpError } from '../lib/errors.js';
 import { sendPushToUser } from '../lib/push.js';
 import { OTP_TTL_SECONDS } from '../lib/otp.js';
-import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp } from '../lib/phoneOtp.js';
+import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp, assertPhoneFreeForHost } from '../lib/phoneOtp.js';
+import { assertNotLockedOut, clearLoginFailures, recordLoginFailure } from '../lib/loginThrottle.js';
 
 export const authRouter = Router();
 
@@ -300,6 +301,7 @@ authRouter.post('/organizer/register', async (req, res, next) => {
 
     const existing = await prisma.organizer.findUnique({ where: { email } });
     if (existing) throw conflict('An account with this email already exists');
+    await assertPhoneFreeForHost(phone);
 
     const passwordHash = await bcrypt.hash(password, 10);
     const organizer = await prisma.organizer.create({
@@ -322,6 +324,74 @@ authRouter.post('/organizer/register', async (req, res, next) => {
         phoneVerified: organizer.phoneVerified,
         status: organizer.status,
         freeTicketsRemaining: organizer.freeTicketsRemaining,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- Host sign-in from the app ----------
+
+const phoneCheckSchema = z.object({ phone: z.string() });
+
+// POST /auth/phone/check: lets the app ask a host for their password instead of
+// sending an SMS. Only verified numbers count, so nobody can claim a host's
+// number by typing it in at signup.
+authRouter.post('/phone/check', async (req, res, next) => {
+  try {
+    const parsed = phoneCheckSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('Phone required');
+    const phone = parseIndianPhone(parsed.data.phone);
+    const hosts = await prisma.organizer.count({ where: { phone, phoneVerified: true } });
+    res.json({ isHost: hosts > 0 });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const hostPhoneLoginSchema = z.object({ phone: z.string(), password: z.string().min(1).max(100) });
+
+// POST /auth/organizer/phone-login: same result as email login, for the app.
+authRouter.post('/organizer/phone-login', async (req, res, next) => {
+  try {
+    const parsed = hostPhoneLoginSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('Phone and password required');
+    const phone = parseIndianPhone(parsed.data.phone);
+    assertNotLockedOut(phone);
+
+    // Numbers aren't unique across hosts, so the password decides which account it is.
+    // If several accounts share the password too, use the one that can actually operate.
+    const statusOrder: Record<string, number> = { approved: 0, pending: 1, suspended: 2 };
+    const candidates = (await prisma.organizer.findMany({ where: { phone, phoneVerified: true } })).sort(
+      (a, b) => (statusOrder[a.status] ?? 3) - (statusOrder[b.status] ?? 3),
+    );
+    let organizer = null;
+    for (const candidate of candidates) {
+      if (await bcrypt.compare(parsed.data.password, candidate.passwordHash)) {
+        organizer = candidate;
+        break;
+      }
+    }
+    if (!organizer) {
+      recordLoginFailure(phone);
+      throw unauthorized('Incorrect password');
+    }
+    clearLoginFailures(phone);
+
+    if (organizer.status === 'suspended') {
+      throw unauthorized('This account has been suspended. Contact Rhoddo support.');
+    }
+
+    const token = signToken({ sub: organizer.id, type: 'organizer', email: organizer.email });
+    res.json({
+      token,
+      organizer: {
+        id: organizer.id,
+        email: organizer.email,
+        name: organizer.name,
+        businessName: organizer.businessName,
+        status: organizer.status,
       },
     });
   } catch (err) {

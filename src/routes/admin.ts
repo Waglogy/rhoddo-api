@@ -1,4 +1,5 @@
 import { onlySent } from '../lib/onlySent.js';
+import { assertPhoneFreeForHost } from '../lib/phoneOtp.js';
 import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -14,8 +15,7 @@ import {
   serializeEvent,
   serializeVenue,
   serializeBooking,
-  toJson,
-} from '../lib/serialize.js';
+  toJson, publicImageUrl } from '../lib/serialize.js';
 import { sendPushToUser } from '../lib/push.js';
 import { sendEveNotifications, sendMorningNotifications } from '../lib/festivalCron.js';
 
@@ -405,6 +405,26 @@ adminRouter.patch('/events/:id/publish', async (req, res, next) => {
   }
 });
 
+// Puts an event at the top of the app's list, above any already chosen, or
+// returns it to the normal date order.
+const showFirstSchema = z.object({ showFirst: z.boolean() });
+
+adminRouter.patch('/events/:id/show-first', async (req, res, next) => {
+  try {
+    const parsed = showFirstSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('showFirst must be a boolean');
+    const top = await prisma.event.aggregate({ _max: { showFirstRank: true } });
+    const event = await prisma.event.update({
+      where: { id: String(req.params.id) },
+      data: { showFirstRank: parsed.data.showFirst ? (top._max.showFirstRank ?? 0) + 1 : null },
+      include: { tiers: true, venue: true },
+    });
+    res.json({ event: serializeEvent(event) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Approving also publishes the event, unless its host is still waiting for
 // approval. Then it stays a draft until the host publishes it. Rejecting keeps it off the app until the
 // host changes the category or edits and resubmits it.
@@ -427,6 +447,147 @@ adminRouter.put('/events/:id/cultural-review', async (req, res, next) => {
       include: { tiers: true, venue: true },
     });
     res.json({ event: serializeEvent(event) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- Promotions (slides at the top of the app) ----------
+
+const promoSchema = z
+  .object({
+    image: z.string().url('Please upload an image'),
+    title: z.string().trim().min(1, 'Headline is required').max(60, 'Keep the headline to 60 characters'),
+    subtitle: z.string().trim().max(120, 'Keep the subtext to 120 characters').nullable().optional(),
+    eventId: z.string().nullable().optional(),
+    active: z.boolean().optional(),
+    startsAt: z.string().datetime().nullable().optional(),
+    endsAt: z.string().datetime().nullable().optional(),
+  })
+  .refine((d) => !d.startsAt || !d.endsAt || new Date(d.endsAt) > new Date(d.startsAt), {
+    message: 'The stop time must be after the start time',
+  });
+
+async function assertPromoEventExists(eventId: string | null | undefined) {
+  if (eventId && !(await prisma.event.findUnique({ where: { id: eventId }, select: { id: true } }))) {
+    throw badRequest('That event no longer exists');
+  }
+}
+
+const promoDates = (d: { startsAt?: string | null; endsAt?: string | null }) => ({
+  ...(d.startsAt !== undefined && { startsAt: d.startsAt ? new Date(d.startsAt) : null }),
+  ...(d.endsAt !== undefined && { endsAt: d.endsAt ? new Date(d.endsAt) : null }),
+});
+
+function serializePromo(p: any) {
+  return {
+    id: p.id,
+    image: publicImageUrl(p.image),
+    title: p.title,
+    subtitle: p.subtitle,
+    eventId: p.eventId,
+    eventTitle: p.event?.title ?? null,
+    active: p.active,
+    startsAt: p.startsAt?.toISOString() ?? null,
+    endsAt: p.endsAt?.toISOString() ?? null,
+  };
+}
+
+const promoInclude = { event: { select: { title: true } } };
+
+adminRouter.get('/promos', async (_req, res, next) => {
+  try {
+    const promos = await prisma.promoSlide.findMany({ include: promoInclude, orderBy: { position: 'asc' } });
+    res.json({ promos: promos.map(serializePromo) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/promos', async (req, res, next) => {
+  try {
+    const parsed = promoSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
+    const d = parsed.data;
+    await assertPromoEventExists(d.eventId);
+    const last = await prisma.promoSlide.aggregate({ _max: { position: true } });
+    const promo = await prisma.promoSlide.create({
+      data: {
+        image: d.image,
+        title: d.title,
+        subtitle: d.subtitle || null,
+        eventId: d.eventId || null,
+        active: d.active ?? true,
+        position: (last._max.position ?? -1) + 1,
+        ...promoDates(d),
+      },
+      include: promoInclude,
+    });
+    res.status(201).json({ promo: serializePromo(promo) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Declared before /promos/:id so "order" isn't read as an id.
+const promoOrderSchema = z.object({ ids: z.array(z.string()).min(1).max(100) });
+
+adminRouter.put('/promos/order', async (req, res, next) => {
+  try {
+    const parsed = promoOrderSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest('Invalid order');
+    await prisma.$transaction(
+      parsed.data.ids.map((id, position) =>
+        prisma.promoSlide.updateMany({ where: { id }, data: { position } }),
+      ),
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/promos/:id', async (req, res, next) => {
+  try {
+    const parsed = promoSchema.safeParse({
+      ...(await prisma.promoSlide
+        .findUnique({ where: { id: String(req.params.id) } })
+        .then((p) => {
+          if (!p) throw notFound('Slide not found');
+          return {
+            image: p.image,
+            title: p.title,
+            startsAt: p.startsAt?.toISOString() ?? null,
+            endsAt: p.endsAt?.toISOString() ?? null,
+          };
+        })),
+      ...req.body,
+    });
+    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
+    const d = parsed.data;
+    await assertPromoEventExists(d.eventId);
+    const promo = await prisma.promoSlide.update({
+      where: { id: String(req.params.id) },
+      data: {
+        image: d.image,
+        title: d.title,
+        ...(req.body.subtitle !== undefined && { subtitle: d.subtitle || null }),
+        ...(req.body.eventId !== undefined && { eventId: d.eventId || null }),
+        ...(d.active !== undefined && { active: d.active }),
+        ...promoDates(d),
+      },
+      include: promoInclude,
+    });
+    res.json({ promo: serializePromo(promo) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/promos/:id', async (req, res, next) => {
+  try {
+    await prisma.promoSlide.deleteMany({ where: { id: String(req.params.id) } });
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }
@@ -544,6 +705,7 @@ adminRouter.put('/organizers/:id/phone-verified', async (req, res, next) => {
     const current = await prisma.organizer.findUnique({ where: { id: String(req.params.id) } });
     if (!current) throw notFound('Host not found');
     if (!current.phone) throw badRequest('This host has no phone number');
+    await assertPhoneFreeForHost(current.phone, current.id);
     const organizer = await prisma.organizer.update({
       where: { id: current.id },
       data: { phoneVerified: true },

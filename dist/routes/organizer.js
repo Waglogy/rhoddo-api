@@ -9,7 +9,7 @@ import path from 'path';
 import fs from 'fs';
 import { prisma } from '../db.js';
 import { requireOrganizer } from '../middleware/auth.js';
-import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp } from '../lib/phoneOtp.js';
+import { assertPhoneFreeForHost, parseIndianPhone, sendPhoneOtp, verifyPhoneOtp } from '../lib/phoneOtp.js';
 import { badRequest, conflict, notFound, forbidden } from '../lib/errors.js';
 import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
 import { culturalStatusAfterHostEdit, syncEventTiers, eventHasEnded, EVENT_ENDED_MESSAGE } from '../lib/eventRules.js';
@@ -155,6 +155,8 @@ organizerRouter.put('/me', async (req, res, next) => {
         // A blank phone leaves the number alone. A new number has to be verified again.
         const phone = rawPhone?.trim() ? parseIndianPhone(rawPhone) : undefined;
         const phoneChanged = phone !== undefined && phone !== current.phone;
+        if (phoneChanged)
+            await assertPhoneFreeForHost(phone, current.id);
         const updated = await prisma.organizer.update({
             where: { id: current.id },
             data: {
@@ -189,6 +191,7 @@ organizerRouter.post('/phone/request', async (req, res, next) => {
         if (org.phoneVerified && org.phone === phone) {
             throw badRequest('This number is already verified');
         }
+        await assertPhoneFreeForHost(phone, org.id);
         await sendPhoneOtp(phone);
         res.json({ ok: true, phone });
     }
@@ -208,6 +211,7 @@ organizerRouter.post('/phone/verify', async (req, res, next) => {
             throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
         const phone = parseIndianPhone(parsed.data.phone);
         const org = await loadApprovedOrganizer(req.auth.sub);
+        await assertPhoneFreeForHost(phone, org.id);
         await verifyPhoneOtp(phone, parsed.data.code);
         const updated = await prisma.organizer.update({
             where: { id: org.id },
@@ -330,7 +334,6 @@ const venueSchema = z.object({
     address: z.string().min(1),
     image: z.string().url(),
     cover: z.string().url(),
-    rating: z.number().min(0).max(5).default(4.5),
     blurb: z.string().min(1),
 });
 organizerRouter.get('/venues', async (req, res, next) => {

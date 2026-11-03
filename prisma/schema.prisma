@@ -125,6 +125,25 @@ model Organizer {
   feePayments   FeePayment[]
 }
 
+// A slide at the top of the app's home screen, managed by admins.
+model PromoSlide {
+  id        String    @id @default(cuid())
+  image     String
+  title     String
+  subtitle  String?
+  position  Int       @default(0)         // lower comes first
+  active    Boolean   @default(true)
+  startsAt  DateTime?
+  endsAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  eventId   String?
+  event     Event?    @relation(fields: [eventId], references: [id], onDelete: SetNull)
+
+  @@index([active, position])
+}
+
 // A Rhoddo fee payment from a host, recorded by hand by an admin.
 model FeePayment {
   id          String    @id @default(cuid())
@@ -183,10 +202,12 @@ model Event {
   attendees     Int          @default(0)
   rating        Float?
   published     Boolean      @default(true)
+  showFirstRank Int?                       // set by admins: higher comes first in the app, null = normal order
   culturalStatus String      @default("approved") // pending | approved | rejected. Only matters for cultural events
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
 
+  promoSlides   PromoSlide[]
   venueId       String
   venue         Venue        @relation(fields: [venueId], references: [id], onDelete: Cascade)
 

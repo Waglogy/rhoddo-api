@@ -159,6 +159,57 @@ ticketsRouter.post('/checkin', async (req, res, next) => {
   }
 });
 
+// ---------- GET /tickets/event/:eventId/guests ----------
+//
+// Who holds a valid ticket and who has come in. Only what's needed at the gate:
+// no phone numbers, emails or ticket codes.
+
+ticketsRouter.get('/event/:eventId/guests', async (req, res, next) => {
+  try {
+    const eventId = String(req.params.eventId);
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      include: { venue: true },
+    });
+    if (!event) throw notFound('Event not found');
+    if (!event.venue.organizerId || event.venue.organizerId !== req.auth!.sub) {
+      throw forbidden("You don't have access to this event");
+    }
+
+    const bookings = await prisma.booking.findMany({
+      where: { eventId, status: 'confirmed' },
+      select: {
+        orderNo: true,
+        user: { select: { name: true } },
+        tickets: {
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true,
+            checkedIn: true,
+            checkedInAt: true,
+            tier: { select: { name: true } },
+          },
+        },
+      },
+    });
+
+    const guests = bookings.flatMap((b) =>
+      b.tickets.map((t, index) => ({
+        id: t.id,
+        name: b.user?.name ?? 'Guest',
+        orderNo: b.orderNo,
+        tierName: t.tier.name,
+        ticketNumber: `${index + 1} of ${b.tickets.length}`,
+        checkedIn: t.checkedIn,
+        checkedInAt: t.checkedInAt?.toISOString() ?? null,
+      })),
+    );
+    res.json({ guests });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ---------- GET /tickets/event/:eventId/stats ----------
 //
 // Live check-in counter for the scanner page header.
