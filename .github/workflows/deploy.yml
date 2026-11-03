@@ -60,6 +60,7 @@ jobs:
           echo "JWT_SECRET=${{ secrets.JWT_SECRET }}" >> /tmp/rhoddo.env
           echo "JWT_EXPIRES=${{ secrets.JWT_EXPIRES }}" >> /tmp/rhoddo.env
           echo "CORS_ORIGIN=${{ secrets.CORS_ORIGIN }}" >> /tmp/rhoddo.env
+          echo "PAYMENT_KEYS_SECRET=${{ secrets.PAYMENT_KEYS_SECRET }}" >> /tmp/rhoddo.env
           echo "FAST2SMS_API_KEY=${{ secrets.FAST2SMS_API_KEY }}" >> /tmp/rhoddo.env
           echo "FAST2SMS_SENDER_ID=${{ secrets.FAST2SMS_SENDER_ID }}" >> /tmp/rhoddo.env
           echo "FAST2SMS_DLT_TEMPLATE_ID=${{ secrets.FAST2SMS_DLT_TEMPLATE_ID }}" >> /tmp/rhoddo.env
@@ -90,4 +91,15 @@ jobs:
             -p 4001:4001 \
             rhoddo-api:latest
           rm /tmp/rhoddo-api.tar
+          # The database update runs on startup. Fail the deploy if the API doesn't come up.
+          for i in $(seq 1 30); do
+            if docker exec rhoddo-api wget -qO- http://127.0.0.1:4001/health >/dev/null 2>&1; then
+              echo "API is healthy"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "API did not start. Recent logs:"
+          docker logs --tail 40 rhoddo-api
+          exit 1
           DEPLOY
