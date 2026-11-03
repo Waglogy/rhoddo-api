@@ -16,7 +16,23 @@
 import { prisma } from '../db.js';
 import { parsePrefs, decideGuardrails } from './notifPrefs.js';
 
-const EXPO_URL = 'https://exp.host/--/api/v2/push/send';
+const EXPO_BASE_URL = 'https://exp.host/--/api/v2/push';
+const EXPO_HEADERS = {
+  Accept: 'application/json',
+  'Accept-encoding': 'gzip, deflate',
+  'Content-Type': 'application/json',
+};
+/** Expo needs a little time before delivery results are ready. */
+const RECEIPT_DELAY_MS = Number(process.env.PUSH_RECEIPT_DELAY_MS) || 60_000;
+
+function pushUrl(path: string): string {
+  // Only tests may point elsewhere.
+  const base =
+    process.env.NODE_ENV !== 'production' && process.env.EXPO_PUSH_URL
+      ? process.env.EXPO_PUSH_URL
+      : EXPO_BASE_URL;
+  return `${base}${path}`;
+}
 const EXPO_TOKEN_RE = /^ExponentPushToken\[[^\]]+\]$|^ExpoPushToken\[[^\]]+\]$/;
 
 export type PushPayload = {
@@ -119,36 +135,80 @@ export async function sendPushToUser(args: SendArgs): Promise<void> {
   // Expo accepts up to 100 messages per request. For the Sikkim scale this
   // will almost always fit in a single call, but batch anyway for correctness.
   for (let i = 0; i < messages.length; i += 100) {
-    const batch = messages.slice(i, i + 100);
-    try {
-      const res = await fetch(EXPO_URL, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Accept-encoding': 'gzip, deflate',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(batch),
-      });
-      const json: any = await res.json().catch(() => null);
+    await sendBatch(messages.slice(i, i + 100));
+  }
+}
 
-      // Expo returns { data: [ { status, id?, message?, details? }, ... ] }.
-      // A DeviceNotRegistered error means the token is dead — drop it.
-      if (Array.isArray(json?.data)) {
-        for (let j = 0; j < json.data.length; j++) {
-          const r = json.data[j];
-          if (r?.status === 'error' && r?.details?.error === 'DeviceNotRegistered') {
-            const deadToken = batch[j]?.to;
-            if (deadToken) {
-              await prisma.deviceToken
-                .deleteMany({ where: { token: deadToken } })
-                .catch(() => {});
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.error('[push] expo send failed', err);
+type PushMessage = { to: string } & Record<string, unknown>;
+
+async function removeDeadToken(token: string): Promise<void> {
+  await prisma.deviceToken.deleteMany({ where: { token } }).catch(() => {});
+}
+
+async function sendBatch(batch: PushMessage[]): Promise<void> {
+  let json: any = null;
+  try {
+    const res = await fetch(pushUrl('/send'), {
+      method: 'POST',
+      headers: EXPO_HEADERS,
+      body: JSON.stringify(batch),
+    });
+    json = await res.json().catch(() => null);
+  } catch (err) {
+    console.error('[push] expo send failed', err);
+    return;
+  }
+
+  // Expo refuses a whole request if its tokens come from different Expo projects,
+  // which happens when someone has devices on old and new builds. Send those singly.
+  if (Array.isArray(json?.errors)) {
+    if (batch.length > 1 && json.errors.some((e: any) => e?.code === 'PUSH_TOO_MANY_EXPERIENCE_IDS')) {
+      for (const message of batch) await sendBatch([message]);
+      return;
+    }
+    console.error('[push] expo rejected the request', JSON.stringify(json.errors).slice(0, 500));
+    return;
+  }
+  if (!Array.isArray(json?.data)) return;
+
+  // Expo returns { data: [ { status, id?, message?, details? }, ... ] }, in message order.
+  const receiptTokens = new Map<string, string>();
+  for (let j = 0; j < json.data.length; j++) {
+    const ticket = json.data[j];
+    const token = batch[j]?.to;
+    if (ticket?.status === 'ok' && ticket.id && token) {
+      receiptTokens.set(ticket.id, token);
+    } else if (ticket?.status === 'error') {
+      if (ticket.details?.error === 'DeviceNotRegistered' && token) await removeDeadToken(token);
+      else console.error('[push] not accepted', ticket.details?.error, ticket.message);
+    }
+  }
+
+  if (receiptTokens.size > 0) {
+    setTimeout(() => {
+      checkReceipts(receiptTokens).catch((err) => console.error('[push] receipt check failed', err));
+    }, RECEIPT_DELAY_MS).unref();
+  }
+}
+
+/**
+ * Being accepted by Expo doesn't mean delivered. Firebase failures, such as wrong
+ * credentials, only appear here, so without this they would be invisible.
+ */
+async function checkReceipts(receiptTokens: Map<string, string>): Promise<void> {
+  const res = await fetch(pushUrl('/getReceipts'), {
+    method: 'POST',
+    headers: EXPO_HEADERS,
+    body: JSON.stringify({ ids: [...receiptTokens.keys()] }),
+  });
+  const json: any = await res.json().catch(() => null);
+  for (const [id, receipt] of Object.entries<any>(json?.data ?? {})) {
+    if (receipt?.status !== 'error') continue;
+    const token = receiptTokens.get(id);
+    if (receipt.details?.error === 'DeviceNotRegistered') {
+      if (token) await removeDeadToken(token);
+    } else {
+      console.error('[push] delivery failed', receipt.details?.error, receipt.message);
     }
   }
 }
