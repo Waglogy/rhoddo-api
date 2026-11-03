@@ -1,4 +1,5 @@
 import { onlySent } from '../lib/onlySent.js';
+import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import multer from 'multer';
@@ -68,7 +69,7 @@ adminRouter.get('/stats', async (_req, res, next) => {
         prisma.user.count(),
         prisma.event.count(),
         prisma.venue.count(),
-        prisma.booking.count(),
+        prisma.booking.count({ where: { status: { in: VISIBLE_BOOKING_STATUSES } } }),
         prisma.organizer.count(),
         prisma.organizer.count({ where: { status: 'pending' } }),
         prisma.booking.aggregate({
@@ -86,6 +87,7 @@ adminRouter.get('/stats', async (_req, res, next) => {
     const feesPaidINR = paid._sum.amountINR ?? 0;
 
     const recentBookings = await prisma.booking.findMany({
+      where: { status: { in: VISIBLE_BOOKING_STATUSES } },
       take: 5,
       orderBy: { createdAt: 'desc' },
       include: {
@@ -215,7 +217,7 @@ adminRouter.get('/events', async (_req, res, next) => {
       include: {
         tiers: true,
         venue: { include: { organizer: true } },
-        _count: { select: { bookings: true } },
+        _count: { select: { bookings: { where: { status: { in: VISIBLE_BOOKING_STATUSES } } } } },
       },
       orderBy: { date: 'desc' },
     });
@@ -435,6 +437,7 @@ adminRouter.put('/events/:id/cultural-review', async (req, res, next) => {
 adminRouter.get('/bookings', async (_req, res, next) => {
   try {
     const bookings = await prisma.booking.findMany({
+      where: { status: { in: VISIBLE_BOOKING_STATUSES } },
       take: 100,
       include: {
         event: { include: { tiers: true, venue: true } },
@@ -612,7 +615,7 @@ adminRouter.get('/users', async (_req, res, next) => {
     const users = await prisma.user.findMany({
       take: 100,
       orderBy: { createdAt: 'desc' },
-      include: { _count: { select: { bookings: true } } },
+      include: { _count: { select: { bookings: { where: { status: { in: VISIBLE_BOOKING_STATUSES } } } } } },
     });
     res.json({
       users: users.map((u) => ({

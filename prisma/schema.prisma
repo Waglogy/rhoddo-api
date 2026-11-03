@@ -111,6 +111,10 @@ model Organizer {
   payoutAccountName String?
   payoutAccountNo   String?
   payoutIfsc        String?
+  // The host's own Razorpay account. Buyers' money goes straight to it.
+  razorpayKeyId        String?
+  razorpayKeySecretEnc String?          // AES-256-GCM, see lib/secretBox.ts. Never send this to any client.
+  razorpayKeysAddedAt  DateTime?
   // Free allowance — a host's first 30 paid tickets carry no Rhoddo fee
   freeTicketsRemaining Int @default(30)
   createdAt     DateTime @default(now())
@@ -250,7 +254,11 @@ model Booking {
   payoutINR   Int      @default(0)          // what the host actually receives = subtotal - discount - platformFeeINR
   total       Int                           // what the BUYER pays = subtotal - discount  (no convenience fee, ever)
   paymentRef  String?
-  status      String   @default("confirmed") // confirmed | cancelled | refunded
+  status      String   @default("confirmed") // pending | confirmed | expired | cancelled | refunded | needs_refund
+  razorpayOrderId   String?
+  razorpayPaymentId String?
+  razorpayKeyId     String?               // the host key this order was opened with
+  holdExpiresAt     DateTime?             // pending bookings reserve seats until this time
   createdAt   DateTime @default(now())
 
   userId      String
@@ -266,6 +274,9 @@ model Booking {
   promoCode   PromoCode? @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
 
   tickets     Ticket[]
+
+  @@index([status, createdAt])
+  @@index([razorpayOrderId])
 }
 
 model Ticket {

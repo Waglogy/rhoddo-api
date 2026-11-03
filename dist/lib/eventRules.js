@@ -9,7 +9,7 @@ import { toJson } from './serialize.js';
 export async function syncEventTiers(tx, eventId, tiers) {
     const existing = await tx.ticketTier.findMany({
         where: { eventId },
-        include: { _count: { select: { bookings: true } } },
+        include: { _count: { select: { bookings: { where: { status: { not: 'expired' } } } } } },
     });
     const unmatched = new Map(existing.map((t) => [t.id, t]));
     for (const input of tiers) {

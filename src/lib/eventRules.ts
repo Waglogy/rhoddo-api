@@ -26,7 +26,7 @@ export async function syncEventTiers(
 ) {
   const existing = await tx.ticketTier.findMany({
     where: { eventId },
-    include: { _count: { select: { bookings: true } } },
+    include: { _count: { select: { bookings: { where: { status: { not: 'expired' } } } } } },
   });
   const unmatched = new Map(existing.map((t) => [t.id, t]));
 

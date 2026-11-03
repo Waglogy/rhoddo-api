@@ -9,6 +9,8 @@ import { venuesRouter } from './routes/venues.js';
 import { bookingsRouter } from './routes/bookings.js';
 import { adminRouter } from './routes/admin.js';
 import { organizerRouter } from './routes/organizer.js';
+import { paymentsRouter } from './routes/payments.js';
+import { startPaymentSweep } from './lib/payments.js';
 import { ticketsRouter } from './routes/tickets.js';
 import { meRouter, mePublicRouter } from './routes/me.js';
 import { savedEventsRouter } from './routes/savedEvents.js';
@@ -59,6 +61,7 @@ app.use('/auth', authRouter);
 app.use('/events', eventsRouter);
 app.use('/venues', venuesRouter);
 app.use('/bookings', bookingsRouter);
+app.use('/payments', paymentsRouter);
 app.use('/admin', adminRouter);
 app.use('/organizer', organizerRouter);
 app.use('/tickets', ticketsRouter);
@@ -84,6 +87,7 @@ app.use((err, _req, res, _next) => {
 });
 // ---------- Start ----------
 const PORT = Number(process.env.PORT || 4001);
+startPaymentSweep();
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`Rhoddo backend listening on http://localhost:${PORT}`);
     startFestivalCron();

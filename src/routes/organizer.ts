@@ -1,4 +1,7 @@
 import { onlySent } from '../lib/onlySent.js';
+import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
+import { RazorpayKeysRejected, checkKeys } from '../lib/razorpay.js';
+import { encryptSecret } from '../lib/secretBox.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import multer from 'multer';
@@ -44,6 +47,92 @@ function gateApproved(orgStatus: string) {
 
 // ---------- Profile ----------
 
+// ---------- Razorpay keys ----------
+
+/** What the host panel may see. The key secret never leaves the server. */
+function paymentsSummary(org: { razorpayKeyId: string | null; razorpayKeysAddedAt: Date | null }) {
+  return {
+    connected: !!org.razorpayKeyId,
+    keyId: org.razorpayKeyId,
+    mode: org.razorpayKeyId?.startsWith('rzp_live_') ? 'live' : org.razorpayKeyId ? 'test' : null,
+    addedAt: org.razorpayKeysAddedAt?.toISOString() ?? null,
+  };
+}
+
+const razorpayKeysSchema = z.object({
+  keyId: z.string().trim().regex(/^rzp_(test|live)_[A-Za-z0-9]+$/, 'Key ID should start with rzp_live_ or rzp_test_'),
+  keySecret: z.string().trim().min(8, 'Enter your Key Secret').max(200),
+});
+
+/** Payments use the current keys, so they can't change while a buyer is mid-checkout. */
+async function assertNoCheckoutsInProgress(organizerId: string) {
+  const inProgress = await prisma.booking.count({
+    where: { status: 'pending', event: { venue: { organizerId } } },
+  });
+  if (inProgress > 0) {
+    throw conflict('Buyers are checking out right now. Try again in about 15 minutes.');
+  }
+}
+
+organizerRouter.put('/payments/razorpay', async (req, res, next) => {
+  try {
+    const org = await loadApprovedOrganizer(req.auth!.sub);
+    const parsed = razorpayKeysSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
+    const { keyId, keySecret } = parsed.data;
+
+    if (process.env.NODE_ENV === 'production' && keyId.startsWith('rzp_test_')) {
+      throw badRequest('Test keys take no real money. Use your live keys, which start with rzp_live_.');
+    }
+    if (keyId !== org.razorpayKeyId) await assertNoCheckoutsInProgress(org.id);
+
+    try {
+      await checkKeys({ keyId, keySecret });
+    } catch (err) {
+      if (err instanceof RazorpayKeysRejected) {
+        throw badRequest("Razorpay didn't accept these keys. Check them and try again.");
+      }
+      throw err;
+    }
+
+    const updated = await prisma.organizer.update({
+      where: { id: org.id },
+      data: {
+        razorpayKeyId: keyId,
+        razorpayKeySecretEnc: encryptSecret(keySecret),
+        razorpayKeysAddedAt: new Date(),
+      },
+    });
+    res.json({ payments: paymentsSummary(updated) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+organizerRouter.delete('/payments/razorpay', async (req, res, next) => {
+  try {
+    const org = await loadApprovedOrganizer(req.auth!.sub);
+    await assertNoCheckoutsInProgress(org.id);
+    const livePaidEvents = await prisma.event.count({
+      where: {
+        published: true,
+        venue: { organizerId: org.id },
+        tiers: { some: { priceINR: { gt: 0 } } },
+      },
+    });
+    if (livePaidEvents > 0) {
+      throw conflict('Unpublish your paid events before removing your keys.');
+    }
+    const updated = await prisma.organizer.update({
+      where: { id: org.id },
+      data: { razorpayKeyId: null, razorpayKeySecretEnc: null, razorpayKeysAddedAt: null },
+    });
+    res.json({ payments: paymentsSummary(updated) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 organizerRouter.get('/me', async (req, res, next) => {
   try {
     // Not gated: a suspended host still needs to see that they're suspended.
@@ -51,6 +140,7 @@ organizerRouter.get('/me', async (req, res, next) => {
     if (!org) throw forbidden('Organizer account not found');
     res.json({
       organizer: {
+        payments: paymentsSummary(org),
         id: org.id,
         email: org.email,
         name: org.name,
@@ -210,7 +300,7 @@ organizerRouter.get('/stats', async (req, res, next) => {
     const eventIds = events.map((e) => e.id);
 
     const [bookingsCount, upcomingEvents, agg] = await Promise.all([
-      prisma.booking.count({ where: { eventId: { in: eventIds } } }),
+      prisma.booking.count({ where: { eventId: { in: eventIds }, status: { in: VISIBLE_BOOKING_STATUSES } } }),
       prisma.event.count({
         where: {
           venueId: { in: venueIds },
@@ -233,7 +323,7 @@ organizerRouter.get('/stats', async (req, res, next) => {
     const balance = await getHostFeeBalance(org.id);
 
     const recentBookings = await prisma.booking.findMany({
-      where: { eventId: { in: eventIds } },
+      where: { eventId: { in: eventIds }, status: { in: VISIBLE_BOOKING_STATUSES } },
       take: 8,
       orderBy: { createdAt: 'desc' },
       include: {
@@ -349,7 +439,7 @@ organizerRouter.delete('/venues/:id', async (req, res, next) => {
     const org = await loadApprovedOrganizer(req.auth!.sub);
     await assertVenueOwned(org.id, String(req.params.id));
     const sold = await prisma.booking.count({
-      where: { status: 'confirmed', event: { venueId: String(req.params.id) } },
+      where: { status: { in: ['confirmed', 'pending', 'needs_refund'] }, event: { venueId: String(req.params.id) } },
     });
     if (sold > 0) {
       throw conflict("This venue has events with bookings, so it can't be deleted.");
@@ -425,7 +515,8 @@ async function ownedVenueIds(organizerId: string): Promise<string[]> {
 }
 
 function confirmedBookingCount(eventId: string) {
-  return prisma.booking.count({ where: { eventId, status: 'confirmed' } });
+  // Includes checkouts in progress, whose buyers may be paying right now.
+  return prisma.booking.count({ where: { eventId, status: { in: ['confirmed', 'pending', 'needs_refund'] } } });
 }
 
 organizerRouter.get('/events', async (req, res, next) => {
@@ -434,7 +525,7 @@ organizerRouter.get('/events', async (req, res, next) => {
     const venueIds = await ownedVenueIds(org.id);
     const events = await prisma.event.findMany({
       where: { venueId: { in: venueIds } },
-      include: { tiers: true, venue: true, _count: { select: { bookings: true } } },
+      include: { tiers: true, venue: true, _count: { select: { bookings: { where: { status: { in: VISIBLE_BOOKING_STATUSES } } } } } },
       orderBy: { date: 'desc' },
     });
     const fees = await eventFeeSummaries(events);
@@ -484,6 +575,7 @@ organizerRouter.post('/events', async (req, res, next) => {
     await assertVenueOwned(org.id, d.venueId);
     const needsCulturalReview = d.category === 'cultural';
     const goesLive = !needsCulturalReview && org.status === 'approved' && d.published;
+    if (goesLive) assertCanSell(org, d.tiers);
     if (goesLive && eventHasEnded(new Date(d.date), d.endDate ? new Date(d.endDate) : null)) {
       throw badRequest(EVENT_ENDED_MESSAGE);
     }
@@ -536,6 +628,13 @@ async function assertEventOwned(organizerId: string, eventId: string) {
 
 const publishSchema = z.object({ published: z.boolean() });
 
+/** A paid event can't go live until its host can actually take the money. */
+function assertCanSell(org: { razorpayKeyId: string | null }, tiers: Array<{ priceINR: number }>) {
+  if (!org.razorpayKeyId && tiers.some((t) => t.priceINR > 0)) {
+    throw badRequest('Add your Razorpay keys in Account before publishing a paid event.');
+  }
+}
+
 organizerRouter.patch('/events/:id/publish', async (req, res, next) => {
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
@@ -552,6 +651,7 @@ organizerRouter.patch('/events/:id/publish', async (req, res, next) => {
       if (!current.published && eventHasEnded(current.date, current.endDate)) {
         throw badRequest(EVENT_ENDED_MESSAGE);
       }
+      assertCanSell(org, await prisma.ticketTier.findMany({ where: { eventId: current.id } }));
     }
 
     const event = await prisma.event.update({
@@ -593,6 +693,9 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
       const date = d.date !== undefined ? new Date(d.date) : current.date;
       const endDate = d.endDate !== undefined ? new Date(d.endDate) : current.endDate;
       if (eventHasEnded(date, endDate)) throw badRequest(EVENT_ENDED_MESSAGE);
+    }
+    if (published) {
+      assertCanSell(org, d.tiers ?? (await prisma.ticketTier.findMany({ where: { eventId: current.id } })));
     }
 
     const event = await prisma.$transaction(async (tx) => {
@@ -653,7 +756,7 @@ organizerRouter.get('/bookings', async (req, res, next) => {
     const org = await loadApprovedOrganizer(req.auth!.sub);
     const venueIds = await ownedVenueIds(org.id);
     const bookings = await prisma.booking.findMany({
-      where: { event: { venueId: { in: venueIds } } },
+      where: { event: { venueId: { in: venueIds } }, status: { in: VISIBLE_BOOKING_STATUSES } },
       take: 200,
       include: {
         event: { include: { tiers: true, venue: true } },
