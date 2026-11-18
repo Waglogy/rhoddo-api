@@ -32,5 +32,6 @@ RUN mkdir -p /app/uploads
 
 EXPOSE 4001
 
-# Run migrations then start
-CMD ["sh", "-c", "npx prisma db push --skip-generate && node dist/index.js"]
+# The deploy workflow updates the database before starting this, so a refused
+# update never takes the running API down.
+CMD ["node", "dist/index.js"]

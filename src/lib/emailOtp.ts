@@ -63,8 +63,11 @@ export async function sendEmailOtp(email: string): Promise<void> {
   <p style="margin:0;font-size:12px;color:#5C6862">If you didn't ask for this, you can ignore this email.</p>
 </div>`,
   });
-  // Without SMTP (local testing) the code is printed above instead of sent.
-  if (!sent && process.env.SMTP_HOST) throw new HttpError(502, 'Could not send the code. Try again shortly.');
+  // Without SMTP in local testing the code is printed above instead. In production a
+  // missing setup must fail loudly, or buyers would wait for a code that never comes.
+  if (!sent && (process.env.SMTP_HOST || process.env.NODE_ENV === 'production')) {
+    throw new HttpError(502, 'Could not send the code. Try again shortly.');
+  }
 }
 
 /** Checks a code and uses it up, or throws the error to show the person. */

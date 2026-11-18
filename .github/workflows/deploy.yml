@@ -5,6 +5,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Manual deploy from the Actions tab. Tick accept_data_loss only after reading the
+  # warning Prisma printed in a failed deploy and checking that no real data is lost.
+  workflow_dispatch:
+    inputs:
+      accept_data_loss:
+        description: 'Apply database changes Prisma warns about (prisma db push --accept-data-loss)'
+        type: boolean
+        default: false
+
+# Never run two deploys at once.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -20,7 +33,7 @@ jobs:
 
   deploy:
     needs: test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -69,6 +82,12 @@ jobs:
           echo "GOOGLE_IOS_CLIENT_ID=${{ secrets.GOOGLE_IOS_CLIENT_ID }}" >> /tmp/rhoddo.env
           echo "GOOGLE_ANDROID_CLIENT_ID=${{ secrets.GOOGLE_ANDROID_CLIENT_ID }}" >> /tmp/rhoddo.env
           echo "GOOGLE_EXPO_CLIENT_ID=${{ secrets.GOOGLE_EXPO_CLIENT_ID }}" >> /tmp/rhoddo.env
+          echo "SMTP_HOST=${{ secrets.SMTP_HOST }}" >> /tmp/rhoddo.env
+          echo "SMTP_PORT=${{ secrets.SMTP_PORT }}" >> /tmp/rhoddo.env
+          echo "SMTP_USER=${{ secrets.SMTP_USER }}" >> /tmp/rhoddo.env
+          echo "SMTP_PASS=${{ secrets.SMTP_PASS }}" >> /tmp/rhoddo.env
+          echo "MAIL_FROM=${{ secrets.MAIL_FROM }}" >> /tmp/rhoddo.env
+          echo "MAIL_REPLY_TO=${{ secrets.MAIL_REPLY_TO }}" >> /tmp/rhoddo.env
 
       - name: Upload .env to server
         run: |
@@ -80,6 +99,18 @@ jobs:
         run: |
           ssh ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} bash -s << 'DEPLOY'
           docker load -i /tmp/rhoddo-api.tar
+          rm /tmp/rhoddo-api.tar
+          # Update the database first, with the new image. If Prisma refuses (for
+          # example a data loss warning), stop here and leave the running API alone.
+          if ! docker run --rm \
+            --network waglogy-net \
+            --env-file /home/${{ secrets.SERVER_USER }}/rhoddo-api/.env \
+            rhoddo-api:latest \
+            npx prisma db push --skip-generate ${{ inputs.accept_data_loss && '--accept-data-loss' || '' }}; then
+            echo "Database update failed, so the running API was left as it was."
+            echo "If the only warning above is safe, run this workflow from the Actions tab with accept_data_loss ticked."
+            exit 1
+          fi
           docker stop rhoddo-api || true
           docker rm rhoddo-api || true
           docker run -d \
@@ -90,8 +121,7 @@ jobs:
             -v /home/${{ secrets.SERVER_USER }}/rhoddo-api/uploads:/app/uploads \
             -p 4001:4001 \
             rhoddo-api:latest
-          rm /tmp/rhoddo-api.tar
-          # The database update runs on startup. Fail the deploy if the API doesn't come up.
+          # Fail the deploy if the API doesn't come up.
           for i in $(seq 1 30); do
             if docker exec rhoddo-api wget -qO- http://127.0.0.1:4001/health >/dev/null 2>&1; then
               echo "API is healthy"
