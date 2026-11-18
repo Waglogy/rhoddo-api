@@ -24,8 +24,16 @@ function getTransporter() {
     });
     return transporter;
 }
+/**
+ * A setting without the quote marks people copy from a .env file. Docker's env file keeps
+ * them, and Brevo rejects a sender written as "Rhoddo <tickets@rhoddo.com>" with quotes.
+ */
+function setting(name) {
+    const value = process.env[name]?.trim().replace(/^(["'])(.*)\1$/, '$2').trim();
+    return value || undefined;
+}
 export function mailFrom() {
-    return process.env.MAIL_FROM || 'Rhoddo <tickets@rhoddo.com>';
+    return setting('MAIL_FROM') || 'Rhoddo <tickets@rhoddo.com>';
 }
 /** Sends one email. Never throws: a mail problem must never affect a booking. */
 export async function sendMail(mail) {
@@ -40,7 +48,7 @@ export async function sendMail(mail) {
     try {
         await t.sendMail({
             from: mailFrom(),
-            replyTo: process.env.MAIL_REPLY_TO || undefined,
+            replyTo: setting('MAIL_REPLY_TO'),
             to: redirect || mail.to,
             subject: redirect ? `[test, for ${mail.to}] ${mail.subject}` : mail.subject,
             text: mail.text,
