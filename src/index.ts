@@ -88,7 +88,7 @@ app.use('/saved-events', savedEventsRouter);
 
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof HttpError) {
-    res.status(err.status).json({ error: err.message });
+    res.status(err.status).json({ error: err.message, ...(err.code && { code: err.code }) });
     return;
   }
   if (err?.code === 'P2025') {

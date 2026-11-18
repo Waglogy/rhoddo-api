@@ -90,14 +90,31 @@ eventsRouter.get('/featured', async (_req, res, next) => {
   }
 });
 
+// GET /events/by-slug/:slug — single event by its short link name (rhoddo.com/r/<slug>)
+eventsRouter.get('/by-slug/:slug', async (req, res, next) => {
+  try {
+    res.json({ event: await loadVisibleEvent({ slug: String(req.params.slug).toLowerCase() }) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /events/:id — single event
 eventsRouter.get('/:id', async (req, res, next) => {
   try {
+    res.json({ event: await loadVisibleEvent({ id: String(req.params.id) }) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function loadVisibleEvent(where: { id: string } | { slug: string }) {
     const event = await prisma.event.findUnique({
-      where: { id: String(req.params.id) },
+      where,
       include: {
         tiers: true,
         venue: true,
+        form: true,
         bookings: {
           where: { status: 'confirmed' },
           select: { qty: true },
@@ -108,8 +125,5 @@ eventsRouter.get('/:id', async (req, res, next) => {
     // with a saved/deep-linked id must not be able to view or book it.
     if (!event || !event.published) throw notFound('Event not found');
     const booked = event.bookings.reduce((sum, b) => sum + b.qty, 0);
-    res.json({ event: serializeEvent({ ...event, attendees: booked }) });
-  } catch (err) {
-    next(err);
-  }
-});
+    return serializeEvent({ ...event, attendees: booked });
+}

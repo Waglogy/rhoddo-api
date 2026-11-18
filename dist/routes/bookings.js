@@ -4,13 +4,17 @@ import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import { badRequest, notFound, conflict } from '../lib/errors.js';
 import { serializeBooking } from '../lib/serialize.js';
-import { VISIBLE_BOOKING_STATUSES, finaliseBooking, holdSeats, notifyBookingConfirmed, prepareSale, } from '../lib/bookingFlow.js';
+import { assertUserAcceptedTerms } from '../lib/legal.js';
+import { VISIBLE_BOOKING_STATUSES, finaliseBooking, holdSeats, notifyBookingConfirmed, prepareSale, rememberCheckoutEmail, } from '../lib/bookingFlow.js';
 export const bookingsRouter = Router();
 const createSchema = z.object({
     eventId: z.string(),
     tierId: z.string(),
     qty: z.number().int().min(1).max(10),
     promoCode: z.string().trim().optional(),
+    formAnswers: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    email: z.string().trim().pipe(z.union([z.literal(''), z.email('Enter a valid email').max(200)])).optional(),
+    phone: z.string().trim().max(20).optional(),
 });
 // POST /bookings: free tickets only. Paid tickets go through /payments, so a ticket
 // can never be issued without a verified payment.
@@ -21,6 +25,7 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
             throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
         const { qty } = parsed.data;
         const userId = req.auth.sub;
+        await assertUserAcceptedTerms(userId);
         const sale = await prepareSale(parsed.data);
         if (sale.total > 0)
             throw conflict('These tickets need to be paid for');
@@ -28,6 +33,7 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
             const held = await holdSeats(tx, sale, { userId, qty, holdExpiresAt: null });
             return finaliseBooking(tx, held.id, null);
         });
+        await rememberCheckoutEmail(userId, parsed.data.email);
         notifyBookingConfirmed(booking);
         res.status(201).json({ booking: serializeBooking(booking) });
     }

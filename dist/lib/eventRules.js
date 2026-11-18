@@ -1,5 +1,5 @@
 // Rules for editing events that may already have ticket sales, and for the
-// review that cultural events need before they can go live.
+// one-time admin review every host event needs before it can go live.
 import { badRequest, conflict } from './errors.js';
 import { toJson } from './serialize.js';
 /**
@@ -39,16 +39,17 @@ export async function syncEventTiers(tx, eventId, tiers) {
         await tx.ticketTier.delete({ where: { id: removed.id } });
     }
 }
-/** Cultural events are fee-free, so a host's own label needs an admin's approval. */
 /** True once an event's last day has passed. Used to stop past events going live. */
 export function eventHasEnded(date, endDate) {
     return (endDate ?? date).getTime() < Date.now();
 }
 export const EVENT_ENDED_MESSAGE = "This event's date has passed. Change the date to publish it.";
-export function culturalStatusAfterHostEdit(args) {
-    const { category, previousCategory, previousStatus, titleChanged } = args;
-    if (category !== 'cultural')
-        return 'approved';
-    const needsReview = previousCategory !== 'cultural' || previousStatus !== 'approved' || titleChanged;
-    return needsReview ? 'pending' : 'approved';
+/**
+ * An event is reviewed once. Later edits keep its approval, but editing a rejected
+ * event sends it back for review.
+ */
+export function reviewStatusAfterHostEdit(previous) {
+    return previous === 'rejected' ? 'pending' : previous;
 }
+export const IN_REVIEW_MESSAGE = 'Rhoddo is reviewing this event. It can go live once approved.';
+export const REJECTED_MESSAGE = 'Rhoddo did not approve this event. Edit it to send it for review again.';

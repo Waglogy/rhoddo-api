@@ -84,28 +84,41 @@ eventsRouter.get('/featured', async (_req, res, next) => {
         next(err);
     }
 });
-// GET /events/:id — single event
-eventsRouter.get('/:id', async (req, res, next) => {
+// GET /events/by-slug/:slug — single event by its short link name (rhoddo.com/r/<slug>)
+eventsRouter.get('/by-slug/:slug', async (req, res, next) => {
     try {
-        const event = await prisma.event.findUnique({
-            where: { id: String(req.params.id) },
-            include: {
-                tiers: true,
-                venue: true,
-                bookings: {
-                    where: { status: 'confirmed' },
-                    select: { qty: true },
-                },
-            },
-        });
-        // Treat a paused (unpublished) event exactly like a missing one — a user
-        // with a saved/deep-linked id must not be able to view or book it.
-        if (!event || !event.published)
-            throw notFound('Event not found');
-        const booked = event.bookings.reduce((sum, b) => sum + b.qty, 0);
-        res.json({ event: serializeEvent({ ...event, attendees: booked }) });
+        res.json({ event: await loadVisibleEvent({ slug: String(req.params.slug).toLowerCase() }) });
     }
     catch (err) {
         next(err);
     }
 });
+// GET /events/:id — single event
+eventsRouter.get('/:id', async (req, res, next) => {
+    try {
+        res.json({ event: await loadVisibleEvent({ id: String(req.params.id) }) });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+async function loadVisibleEvent(where) {
+    const event = await prisma.event.findUnique({
+        where,
+        include: {
+            tiers: true,
+            venue: true,
+            form: true,
+            bookings: {
+                where: { status: 'confirmed' },
+                select: { qty: true },
+            },
+        },
+    });
+    // Treat a paused (unpublished) event exactly like a missing one — a user
+    // with a saved/deep-linked id must not be able to view or book it.
+    if (!event || !event.published)
+        throw notFound('Event not found');
+    const booked = event.bookings.reduce((sum, b) => sum + b.qty, 0);
+    return serializeEvent({ ...event, attendees: booked });
+}

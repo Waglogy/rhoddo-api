@@ -10,11 +10,14 @@ import fs from 'fs';
 import { prisma } from '../db.js';
 import { requireAdmin } from '../middleware/auth.js';
 import { badRequest, notFound, conflict } from '../lib/errors.js';
-import { syncEventTiers } from '../lib/eventRules.js';
+import { eventHasEnded, syncEventTiers } from '../lib/eventRules.js';
+import { MAX_COMMISSION_PERCENT, normaliseCommissionPercent } from '../lib/fees.js';
 import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
+import { formResponsesCsv } from './organizer.js';
 import { serializeEvent, serializeVenue, serializeBooking, toJson, publicImageUrl } from '../lib/serialize.js';
 import { sendPushToUser } from '../lib/push.js';
 import { sendEveNotifications, sendMorningNotifications } from '../lib/festivalCron.js';
+import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/eventSlug.js';
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
 // ---------- Upload ----------
@@ -56,13 +59,14 @@ adminRouter.post('/upload', upload.single('file'), (req, res, next) => {
 // ---------- Dashboard stats ----------
 adminRouter.get('/stats', async (_req, res, next) => {
     try {
-        const [users, events, venues, bookings, organizers, pendingOrganizers, agg] = await Promise.all([
+        const [users, events, venues, bookings, organizers, pendingOrganizers, pendingEvents, agg] = await Promise.all([
             prisma.user.count(),
             prisma.event.count(),
             prisma.venue.count(),
             prisma.booking.count({ where: { status: { in: VISIBLE_BOOKING_STATUSES } } }),
             prisma.organizer.count(),
             prisma.organizer.count({ where: { status: 'pending' } }),
+            prisma.event.count({ where: { reviewStatus: 'pending' } }),
             prisma.booking.aggregate({
                 where: { status: 'confirmed' },
                 _sum: { total: true, platformFeeINR: true },
@@ -91,6 +95,7 @@ adminRouter.get('/stats', async (_req, res, next) => {
                 bookings,
                 organizers,
                 pendingOrganizers,
+                pendingEvents,
                 upcomingEvents,
                 revenueINR: agg._sum.total ?? 0,
                 platformFeeINR: agg._sum.platformFeeINR ?? 0,
@@ -194,12 +199,14 @@ const eventSchema = z.object({
     tags: z.array(z.string()).default([]),
     published: z.boolean().default(true),
     tiers: z.array(tierInputSchema).min(1),
+    slug: z.string().max(200).optional(),
 });
 adminRouter.get('/events', async (_req, res, next) => {
     try {
         const events = await prisma.event.findMany({
             include: {
                 tiers: true,
+                form: true,
                 venue: { include: { organizer: true } },
                 _count: { select: { bookings: { where: { status: { in: VISIBLE_BOOKING_STATUSES } } } } },
             },
@@ -209,6 +216,7 @@ adminRouter.get('/events', async (_req, res, next) => {
             events: events.map((e) => ({
                 ...serializeEvent(e),
                 bookingCount: e._count.bookings,
+                commissionPercent: e.commissionPercent,
                 // Host attribution: events belong to an organizer via their venue.
                 // Legacy/platform-owned venues have no organizer → null (grouped as
                 // "Platform" on the admin side).
@@ -218,6 +226,7 @@ adminRouter.get('/events', async (_req, res, next) => {
                         businessName: e.venue.organizer.businessName,
                         name: e.venue.organizer.name,
                         status: e.venue.organizer.status,
+                        commissionPercent: e.venue.organizer.commissionPercent,
                     }
                     : null,
             })),
@@ -231,11 +240,26 @@ adminRouter.get('/events/:id', async (req, res, next) => {
     try {
         const event = await prisma.event.findUnique({
             where: { id: String(req.params.id) },
-            include: { tiers: true, venue: true },
+            include: { tiers: true, venue: true, form: true },
         });
         if (!event)
             throw notFound('Event not found');
-        res.json({ event: serializeEvent(event) });
+        res.json({ event: { ...serializeEvent(event), commissionPercent: event.commissionPercent } });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+adminRouter.get('/events/:id/form-responses.csv', async (req, res, next) => {
+    try {
+        const exists = await prisma.event.findUnique({ where: { id: String(req.params.id) }, select: { id: true } });
+        if (!exists)
+            throw notFound('Event not found');
+        const { csv, filename } = await formResponsesCsv(exists.id);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send('\uFEFF' + csv);
     }
     catch (err) {
         next(err);
@@ -259,9 +283,13 @@ adminRouter.post('/events', async (req, res, next) => {
         await assertCategoryAllowed(d.category);
         if (d.published && !(await venueHostApproved(d.venueId)))
             throw badRequest(HOST_NOT_APPROVED);
+        const slug = d.slug ? cleanSlugInput(d.slug) : await uniqueSlugFromTitle(prisma, d.title);
+        if (d.slug)
+            await assertSlugFree(prisma, slug);
         const event = await prisma.event.create({
             data: {
                 title: d.title,
+                slug,
                 tagline: d.tagline,
                 category: d.category,
                 district: d.district,
@@ -308,6 +336,12 @@ adminRouter.put('/events/:id', async (req, res, next) => {
             !(await venueHostApproved(d.venueId ?? existing.venueId))) {
             throw badRequest(HOST_NOT_APPROVED);
         }
+        // Older events get a link name the first time they're saved.
+        const slug = d.slug
+            ? cleanSlugInput(d.slug)
+            : existing.slug ?? (await uniqueSlugFromTitle(prisma, d.title ?? existing.title));
+        if (d.slug)
+            await assertSlugFree(prisma, slug, existing.id);
         // Basic fields update
         const event = await prisma.$transaction(async (tx) => {
             const updated = await tx.event.update({
@@ -316,8 +350,6 @@ adminRouter.put('/events/:id', async (req, res, next) => {
                     ...(d.title !== undefined && { title: d.title }),
                     ...(d.tagline !== undefined && { tagline: d.tagline }),
                     ...(d.category !== undefined && { category: d.category }),
-                    // An admin's own edit counts as approval.
-                    culturalStatus: 'approved',
                     ...(d.district !== undefined && { district: d.district }),
                     ...(d.date !== undefined && { date: new Date(d.date) }),
                     ...(d.endDate !== undefined && { endDate: d.endDate ? new Date(d.endDate) : null }),
@@ -330,6 +362,7 @@ adminRouter.put('/events/:id', async (req, res, next) => {
                     ...(d.about !== undefined && { about: d.about }),
                     ...(d.tags !== undefined && { tags: toJson(d.tags) }),
                     ...(d.published !== undefined && { published: d.published }),
+                    slug,
                 },
             });
             if (d.tiers)
@@ -367,10 +400,8 @@ adminRouter.patch('/events/:id/publish', async (req, res, next) => {
         const current = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
         if (!current)
             throw notFound('Event not found');
-        if (parsed.data.published &&
-            current.category === 'cultural' &&
-            current.culturalStatus !== 'approved') {
-            throw badRequest('Approve this cultural event before publishing it');
+        if (parsed.data.published && current.reviewStatus !== 'approved') {
+            throw badRequest('Approve this event before publishing it');
         }
         if (parsed.data.published && !(await venueHostApproved(current.venueId))) {
             throw badRequest(HOST_NOT_APPROVED);
@@ -406,30 +437,72 @@ adminRouter.patch('/events/:id/show-first', async (req, res, next) => {
         next(err);
     }
 });
-// Approving also publishes the event, unless its host is still waiting for
-// approval. Then it stays a draft until the host publishes it. Rejecting keeps it off the app until the
-// host changes the category or edits and resubmits it.
-const culturalReviewSchema = z.object({ decision: z.enum(['approved', 'rejected']) });
-adminRouter.put('/events/:id/cultural-review', async (req, res, next) => {
+const commissionSchema = z
+    .number({ error: 'Enter the commission as a number' })
+    .transform((v, ctx) => {
+    const n = normaliseCommissionPercent(v);
+    if (n === null) {
+        ctx.addIssue({ code: 'custom', message: `Commission must be between 0% and ${MAX_COMMISSION_PERCENT}%` });
+        return z.NEVER;
+    }
+    return n;
+});
+// Every host event is reviewed once. Approving sets Rhoddo's commission for the event
+// and publishes it, unless its host isn't approved yet or can't take payments, in
+// which case it stays a draft for the host to publish. Rejecting keeps it off the app
+// until the host edits it, which sends it back for review.
+const eventReviewSchema = z.discriminatedUnion('decision', [
+    z.object({ decision: z.literal('approved'), commissionPercent: commissionSchema }),
+    z.object({ decision: z.literal('rejected') }),
+]);
+adminRouter.put('/events/:id/review', async (req, res, next) => {
     try {
-        const parsed = culturalReviewSchema.safeParse(req.body);
+        const parsed = eventReviewSchema.safeParse(req.body);
         if (!parsed.success)
-            throw badRequest('Decision must be approved or rejected');
-        const current = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
+            throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid review');
+        const current = await prisma.event.findUnique({
+            where: { id: String(req.params.id) },
+            include: { tiers: true, venue: { include: { organizer: true } } },
+        });
         if (!current)
             throw notFound('Event not found');
-        if (current.category !== 'cultural')
-            throw badRequest('This is not a cultural event');
-        const approved = parsed.data.decision === 'approved';
+        const d = parsed.data;
+        const host = current.venue.organizer;
+        const canGoLive = d.decision === 'approved' &&
+            (!host ||
+                (host.status === 'approved' &&
+                    (host.razorpayKeyId !== null || current.tiers.every((t) => t.priceINR <= 0)) &&
+                    !eventHasEnded(current.date, current.endDate)));
         const event = await prisma.event.update({
             where: { id: current.id },
             data: {
-                culturalStatus: parsed.data.decision,
-                published: approved && (await venueHostApproved(current.venueId)),
+                reviewStatus: d.decision,
+                published: canGoLive,
+                ...(d.decision === 'approved' && { commissionPercent: d.commissionPercent }),
             },
             include: { tiers: true, venue: true },
         });
-        res.json({ event: serializeEvent(event) });
+        res.json({ event: { ...serializeEvent(event), commissionPercent: event.commissionPercent } });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+// Changes an approved event's commission. Bookings already made keep their fee.
+adminRouter.put('/events/:id/commission', async (req, res, next) => {
+    try {
+        const parsed = z.object({ commissionPercent: commissionSchema }).safeParse(req.body);
+        if (!parsed.success)
+            throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid commission');
+        const current = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
+        if (!current)
+            throw notFound('Event not found');
+        const event = await prisma.event.update({
+            where: { id: current.id },
+            data: { commissionPercent: parsed.data.commissionPercent },
+            include: { tiers: true, venue: true },
+        });
+        res.json({ event: { ...serializeEvent(event), commissionPercent: event.commissionPercent } });
     }
     catch (err) {
         next(err);
@@ -719,7 +792,7 @@ adminRouter.get('/organizers', async (_req, res, next) => {
                 phone: o.phone,
                 phoneVerified: o.phoneVerified,
                 status: o.status,
-                freeTicketsRemaining: o.freeTicketsRemaining,
+                commissionPercent: o.commissionPercent,
                 venueCount: o._count.venues,
                 ...balances[i],
                 recentFeePayments: o.feePayments.map(serializeFeePayment),
@@ -734,6 +807,7 @@ adminRouter.get('/organizers', async (_req, res, next) => {
 });
 const statusSchema = z.object({
     status: z.enum(['pending', 'approved', 'suspended']),
+    commissionPercent: commissionSchema.optional(),
 });
 const feePaymentSchema = z.object({
     amountINR: z.number().int().min(1, 'Enter an amount of at least ₹1'),
@@ -783,6 +857,85 @@ adminRouter.delete('/fee-payments/:id', async (req, res, next) => {
         next(err);
     }
 });
+// ---------- Deleting a host ----------
+// Removes the host with their venues and events, and with those every booking,
+// ticket, form answer and promo code, plus their fee records. It can't be undone,
+// so the admin panel shows this summary first and the request must repeat the
+// host's business name.
+async function hostDeletionSummary(organizerId, db = prisma) {
+    const now = new Date();
+    const eventWhere = { venue: { organizerId } };
+    const [venues, events, upcomingEvents, bookings, upcomingTickets, checkoutsInProgress, balance] = await Promise.all([
+        db.venue.count({ where: { organizerId } }),
+        db.event.count({ where: eventWhere }),
+        db.event.count({ where: { ...eventWhere, OR: [{ endDate: { gte: now } }, { endDate: null, date: { gte: now } }] } }),
+        db.booking.count({ where: { event: eventWhere, status: { in: VISIBLE_BOOKING_STATUSES } } }),
+        db.booking.aggregate({
+            where: {
+                status: 'confirmed',
+                event: { ...eventWhere, OR: [{ endDate: { gte: now } }, { endDate: null, date: { gte: now } }] },
+            },
+            _sum: { qty: true },
+        }),
+        db.booking.count({ where: { event: eventWhere, status: 'pending' } }),
+        getHostFeeBalance(organizerId, db),
+    ]);
+    return {
+        venues,
+        events,
+        upcomingEvents,
+        bookings,
+        upcomingTickets: upcomingTickets._sum.qty ?? 0,
+        checkoutsInProgress,
+        feesDueINR: balance.dueINR,
+    };
+}
+adminRouter.get('/organizers/:id/deletion-summary', async (req, res, next) => {
+    try {
+        const organizer = await prisma.organizer.findUnique({ where: { id: String(req.params.id) } });
+        if (!organizer)
+            throw notFound('Host not found');
+        res.json({ businessName: organizer.businessName, ...(await hostDeletionSummary(organizer.id)) });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+const deleteHostSchema = z.object({ confirmName: z.string() });
+adminRouter.delete('/organizers/:id', async (req, res, next) => {
+    try {
+        const parsed = deleteHostSchema.safeParse(req.body);
+        if (!parsed.success)
+            throw badRequest("Type the host's business name to confirm");
+        const organizerId = String(req.params.id);
+        const deleted = await prisma.$transaction(async (tx) => {
+            // Locked, so no booking or edit for this host can slip in while it's removed.
+            const rows = await tx.$queryRaw `
+          SELECT "businessName" FROM "Organizer" WHERE id = ${organizerId} FOR UPDATE`;
+            if (rows.length === 0)
+                throw notFound('Host not found');
+            if (parsed.data.confirmName.trim() !== rows[0].businessName.trim()) {
+                throw badRequest("The name doesn't match this host's business name");
+            }
+            const summary = await hostDeletionSummary(organizerId, tx);
+            if (summary.checkoutsInProgress > 0) {
+                throw conflict('Buyers are paying for this host\'s tickets right now. Try again in about 15 minutes.');
+            }
+            // Deleting an event also deletes its tiers, bookings, tickets, form and promo codes.
+            await tx.event.deleteMany({ where: { venue: { organizerId } } });
+            await tx.venue.deleteMany({ where: { organizerId } });
+            await tx.feePayment.deleteMany({ where: { organizerId } });
+            await tx.organizer.delete({ where: { id: organizerId } });
+            return { businessName: rows[0].businessName, ...summary };
+        }, { timeout: 30000 });
+        console.log(`[admin] host deleted by ${req.auth.sub}: ${deleted.businessName} (${organizerId}), ` +
+            `${deleted.events} events, ${deleted.bookings} bookings`);
+        res.json({ ok: true, deleted });
+    }
+    catch (err) {
+        next(err);
+    }
+});
 // For when an admin has confirmed the number themselves, such as by calling the host.
 adminRouter.put('/organizers/:id/phone-verified', async (req, res, next) => {
     try {
@@ -806,25 +959,30 @@ adminRouter.put('/organizers/:id/status', async (req, res, next) => {
     try {
         const parsed = statusSchema.safeParse(req.body);
         if (!parsed.success)
-            throw badRequest('Invalid status');
-        const { status } = parsed.data;
+            throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid status');
+        const { status, commissionPercent } = parsed.data;
         const current = await prisma.organizer.findUnique({ where: { id: String(req.params.id) } });
         if (!current)
             throw notFound('Host not found');
         if (status === 'approved' && !current.phoneVerified) {
             throw badRequest("Verify the host's phone number before approving");
         }
+        if (status === 'approved' && commissionPercent === undefined && current.commissionPercent === null) {
+            throw badRequest("Set Rhoddo's commission for this host before approving");
+        }
         const organizer = await prisma.organizer.update({
             where: { id: current.id },
             data: {
                 status,
                 ...(status === 'approved' && { approvedAt: new Date() }),
+                ...(commissionPercent !== undefined && { commissionPercent }),
             },
         });
         res.json({
             organizer: {
                 id: organizer.id,
                 status: organizer.status,
+                commissionPercent: organizer.commissionPercent,
                 approvedAt: organizer.approvedAt?.toISOString() ?? null,
             },
         });
@@ -833,24 +991,21 @@ adminRouter.put('/organizers/:id/status', async (req, res, next) => {
         next(err);
     }
 });
-const grantSchema = z.object({
-    freeTicketsRemaining: z.number().int().min(0),
-});
-adminRouter.put('/organizers/:id/credit', async (req, res, next) => {
+// Changes a host's rate. It's the starting rate for events reviewed from now on.
+// Events already approved keep their own rate.
+adminRouter.put('/organizers/:id/commission', async (req, res, next) => {
     try {
-        const parsed = grantSchema.safeParse(req.body);
+        const parsed = z.object({ commissionPercent: commissionSchema }).safeParse(req.body);
         if (!parsed.success)
-            throw badRequest('Invalid credit amount');
+            throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid commission');
+        const current = await prisma.organizer.findUnique({ where: { id: String(req.params.id) } });
+        if (!current)
+            throw notFound('Host not found');
         const organizer = await prisma.organizer.update({
-            where: { id: String(req.params.id) },
-            data: { freeTicketsRemaining: parsed.data.freeTicketsRemaining },
+            where: { id: current.id },
+            data: { commissionPercent: parsed.data.commissionPercent },
         });
-        res.json({
-            organizer: {
-                id: organizer.id,
-                freeTicketsRemaining: organizer.freeTicketsRemaining,
-            },
-        });
+        res.json({ organizer: { id: organizer.id, commissionPercent: organizer.commissionPercent } });
     }
     catch (err) {
         next(err);

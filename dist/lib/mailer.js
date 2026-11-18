@@ -1,0 +1,56 @@
+// Sends email through any SMTP service (Brevo for now). Set SMTP_HOST, SMTP_PORT,
+// SMTP_USER, SMTP_PASS and MAIL_FROM to send for real. Without them, emails are
+// printed to the console instead, so local testing never mails real people. Set
+// MAIL_REDIRECT_TO to send every email to one test inbox instead of to buyers.
+import nodemailer from 'nodemailer';
+let transporter;
+function getTransporter() {
+    if (transporter !== undefined)
+        return transporter;
+    const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS } = process.env;
+    if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS) {
+        transporter = null;
+        if (process.env.NODE_ENV === 'production') {
+            console.warn('[mail] SMTP is not configured, so confirmation emails are not being sent');
+        }
+        return transporter;
+    }
+    const port = Number(SMTP_PORT || 587);
+    transporter = nodemailer.createTransport({
+        host: SMTP_HOST,
+        port,
+        secure: port === 465, // 587 upgrades to TLS with STARTTLS
+        auth: { user: SMTP_USER, pass: SMTP_PASS },
+    });
+    return transporter;
+}
+export function mailFrom() {
+    return process.env.MAIL_FROM || 'Rhoddo <tickets@rhoddo.com>';
+}
+/** Sends one email. Never throws: a mail problem must never affect a booking. */
+export async function sendMail(mail) {
+    const t = getTransporter();
+    if (!t) {
+        console.log(`[mail] (not sent, SMTP not configured) to ${mail.to}: ${mail.subject}\n` +
+            `${mail.text}\n[mail] ${mail.attachments?.length ?? 0} attachment(s)`);
+        return false;
+    }
+    // For testing: every email goes to this one address instead of the real buyer.
+    const redirect = process.env.MAIL_REDIRECT_TO?.trim();
+    try {
+        await t.sendMail({
+            from: mailFrom(),
+            replyTo: process.env.MAIL_REPLY_TO || undefined,
+            to: redirect || mail.to,
+            subject: redirect ? `[test, for ${mail.to}] ${mail.subject}` : mail.subject,
+            text: mail.text,
+            html: mail.html,
+            attachments: mail.attachments,
+        });
+        return true;
+    }
+    catch (err) {
+        console.error('[mail] send failed', mail.to, err instanceof Error ? err.message : err);
+        return false;
+    }
+}

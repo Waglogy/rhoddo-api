@@ -1,8 +1,11 @@
 export class HttpError extends Error {
     status;
-    constructor(status, message) {
+    /** A fixed value apps can act on, e.g. TERMS_REQUIRED opens the terms screen. */
+    code;
+    constructor(status, message, code) {
         super(message);
         this.status = status;
+        this.code = code;
     }
 }
 export const badRequest = (msg) => new HttpError(400, msg);

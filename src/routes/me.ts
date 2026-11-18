@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { recordTermsAcceptance, userHasAcceptedTerms } from '../lib/legal.js';
 import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import { badRequest } from '../lib/errors.js';
@@ -64,11 +65,12 @@ meRouter.get('/', async (req, res, next) => {
         avatarUrl: true,
         emailVerified: true,
         phoneVerified: true,
+        termsVersion: true,
         createdAt: true,
       },
     });
     if (!user) throw badRequest('User not found');
-    res.json({ user });
+    res.json({ user: withTermsFlag(user) });
   } catch (err) {
     next(err);
   }
@@ -158,6 +160,7 @@ meRouter.patch('/', async (req, res, next) => {
         avatarUrl: true,
         emailVerified: true,
         phoneVerified: true,
+        termsVersion: true,
       },
     });
 
@@ -172,7 +175,7 @@ meRouter.patch('/', async (req, res, next) => {
       }).catch(() => {});
     }
 
-    res.json({ user });
+    res.json({ user: withTermsFlag(user) });
   } catch (err) {
     next(err);
   }
@@ -183,6 +186,22 @@ meRouter.patch('/', async (req, res, next) => {
 // GET returns the parsed prefs merged over DEFAULT_PREFS so a fresh user
 // sees a sensible starter set instead of an empty object. PATCH accepts
 // any subset of fields and persists the merged result.
+
+/** The user as the app sees it: whether they've accepted the current Terms, not which version. */
+function withTermsFlag<T extends { termsVersion: string | null }>(user: T) {
+  const { termsVersion, ...rest } = user;
+  return { ...rest, termsAccepted: userHasAcceptedTerms({ termsVersion }) };
+}
+
+// POST /me/accept-terms: the buyer accepted the current Terms of Use and Privacy Policy.
+meRouter.post('/accept-terms', async (req, res, next) => {
+  try {
+    const { version, acceptedAt } = await recordTermsAcceptance('user', req.auth!.sub, req);
+    res.json({ ok: true, version, acceptedAt: acceptedAt.toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
 
 meRouter.get('/notif-prefs', async (req, res, next) => {
   try {

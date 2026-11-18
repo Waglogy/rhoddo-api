@@ -13,9 +13,12 @@ import { requireOrganizer } from '../middleware/auth.js';
 import { assertPhoneFreeForHost, parseIndianPhone, sendPhoneOtp, verifyPhoneOtp } from '../lib/phoneOtp.js';
 import { badRequest, conflict, notFound, forbidden } from '../lib/errors.js';
 import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
-import { culturalStatusAfterHostEdit, syncEventTiers, eventHasEnded, EVENT_ENDED_MESSAGE } from '../lib/eventRules.js';
+import { hostHasAcceptedTerms, recordTermsAcceptance, termsRequired } from '../lib/legal.js';
+import { answersToCsv, assertFormChangeKeepsAnswers, eventFormInputSchema, parseStoredForm, serializeEventForm, } from '../lib/eventForms.js';
+import { reviewStatusAfterHostEdit, syncEventTiers, eventHasEnded, EVENT_ENDED_MESSAGE, IN_REVIEW_MESSAGE, REJECTED_MESSAGE, } from '../lib/eventRules.js';
 import { serializeEvent, serializeVenue, serializeBooking, toJson, } from '../lib/serialize.js';
-import { FREE_TICKET_ALLOWANCE, PER_TICKET_FEE_INR, SMALL_EVENT_MAX_TICKETS, isAlwaysFreeCategory, summariseEventFees, } from '../lib/fees.js';
+import { computeBookingFee, effectiveCommissionPercent, summariseEventFees } from '../lib/fees.js';
+import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/eventSlug.js';
 export const organizerRouter = Router();
 organizerRouter.use(requireOrganizer);
 // ---------- Helper: load + gate the organizer ----------
@@ -25,6 +28,8 @@ async function loadApprovedOrganizer(organizerId) {
         throw forbidden('Organizer account not found');
     if (org.status === 'suspended')
         throw forbidden('Account suspended');
+    if (!hostHasAcceptedTerms(org))
+        throw termsRequired('host');
     return org;
 }
 function gateApproved(orgStatus) {
@@ -115,6 +120,20 @@ organizerRouter.delete('/payments/razorpay', async (req, res, next) => {
         next(err);
     }
 });
+// POST /organizer/accept-terms: the host accepted the current Host Terms. Not gated,
+// because a host who hasn't accepted yet needs it to get in.
+organizerRouter.post('/accept-terms', async (req, res, next) => {
+    try {
+        const org = await prisma.organizer.findUnique({ where: { id: req.auth.sub } });
+        if (!org)
+            throw forbidden('Organizer account not found');
+        const { version, acceptedAt } = await recordTermsAcceptance('host', org.id, req);
+        res.json({ ok: true, version, acceptedAt: acceptedAt.toISOString() });
+    }
+    catch (err) {
+        next(err);
+    }
+});
 organizerRouter.get('/me', async (req, res, next) => {
     try {
         // Not gated: a suspended host still needs to see that they're suspended.
@@ -131,7 +150,8 @@ organizerRouter.get('/me', async (req, res, next) => {
                 phone: org.phone,
                 phoneVerified: org.phoneVerified,
                 status: org.status,
-                freeTicketsRemaining: org.freeTicketsRemaining,
+                commissionPercent: org.commissionPercent,
+                termsAccepted: hostHasAcceptedTerms(org),
                 createdAt: org.createdAt.toISOString(),
                 approvedAt: org.approvedAt?.toISOString() ?? null,
             },
@@ -317,7 +337,7 @@ organizerRouter.get('/stats', async (req, res, next) => {
                 feesDueINR: balance.dueINR,
                 payoutINR: (agg._sum.total ?? 0) - (agg._sum.platformFeeINR ?? 0),
                 discountGivenINR: agg._sum.discount ?? 0,
-                freeTicketsRemaining: org.freeTicketsRemaining,
+                commissionPercent: org.commissionPercent,
                 status: org.status,
             },
             recentBookings: recentBookings.map(serializeBooking),
@@ -449,8 +469,9 @@ const eventSchema = z.object({
     tags: z.array(z.string()).default([]),
     published: z.boolean().default(true),
     tiers: z.array(tierInputSchema).min(1),
+    slug: z.string().max(200).optional(),
 });
-async function eventFeeSummaries(events) {
+async function eventFeeSummaries(events, hostPercent) {
     const rows = await prisma.booking.groupBy({
         by: ['eventId'],
         where: {
@@ -458,16 +479,17 @@ async function eventFeeSummaries(events) {
             status: 'confirmed',
             total: { gt: 0 },
         },
-        _sum: { qty: true, freeTicketsUsed: true, platformFeeINR: true },
+        _sum: { qty: true, total: true, platformFeeINR: true },
     });
     const byEvent = new Map(rows.map((r) => [r.eventId, r._sum]));
     return new Map(events.map((e) => {
         const sum = byEvent.get(e.id);
         return [
             e.id,
-            summariseEventFees(e.category, {
-                ticketsSold: sum?.qty ?? 0,
-                freeTicketsUsed: sum?.freeTicketsUsed ?? 0,
+            summariseEventFees({
+                commissionPercent: effectiveCommissionPercent(e.commissionPercent, hostPercent),
+                paidTickets: sum?.qty ?? 0,
+                salesINR: sum?.total ?? 0,
                 feesRecordedINR: sum?.platformFeeINR ?? 0,
             }),
         ];
@@ -493,7 +515,7 @@ organizerRouter.get('/events', async (req, res, next) => {
             include: { tiers: true, venue: true, _count: { select: { bookings: { where: { status: { in: VISIBLE_BOOKING_STATUSES } } } } } },
             orderBy: { date: 'desc' },
         });
-        const fees = await eventFeeSummaries(events);
+        const fees = await eventFeeSummaries(events, org.commissionPercent);
         res.json({
             events: events.map((e) => ({
                 ...serializeEvent(e),
@@ -512,13 +534,13 @@ organizerRouter.get('/events/:id', async (req, res, next) => {
         const org = await loadApprovedOrganizer(req.auth.sub);
         const event = await prisma.event.findUnique({
             where: { id: String(req.params.id) },
-            include: { tiers: true, venue: true, promoCodes: true },
+            include: { tiers: true, venue: true, promoCodes: true, form: true },
         });
         if (!event)
             throw notFound('Event not found');
         if (event.venue.organizerId !== org.id)
             throw forbidden('Not your event');
-        const fees = await eventFeeSummaries([event]);
+        const fees = await eventFeeSummaries([event], org.commissionPercent);
         res.json({
             event: {
                 ...serializeEvent(event),
@@ -542,16 +564,14 @@ organizerRouter.post('/events', async (req, res, next) => {
         const d = parsed.data;
         await assertVenueOwned(org.id, d.venueId);
         await assertCategoryAllowed(d.category);
-        const needsCulturalReview = d.category === 'cultural';
-        const goesLive = !needsCulturalReview && org.status === 'approved' && d.published;
-        if (goesLive)
-            assertCanSell(org, d.tiers);
-        if (goesLive && eventHasEnded(new Date(d.date), d.endDate ? new Date(d.endDate) : null)) {
-            throw badRequest(EVENT_ENDED_MESSAGE);
-        }
+        const slug = d.slug ? cleanSlugInput(d.slug) : await uniqueSlugFromTitle(prisma, d.title);
+        if (d.slug)
+            await assertSlugFree(prisma, slug);
+        // Every new event waits for an admin's review, so it starts as a draft.
         const event = await prisma.event.create({
             data: {
                 title: d.title,
+                slug,
                 tagline: d.tagline,
                 category: d.category,
                 district: d.district,
@@ -565,8 +585,8 @@ organizerRouter.post('/events', async (req, res, next) => {
                 priceFromINR: d.priceFromINR,
                 about: d.about,
                 tags: toJson(d.tags),
-                published: goesLive,
-                culturalStatus: needsCulturalReview ? 'pending' : 'approved',
+                published: false,
+                reviewStatus: 'pending',
                 tiers: {
                     create: d.tiers.map((t) => ({
                         name: t.name,
@@ -612,9 +632,10 @@ organizerRouter.patch('/events/:id/publish', async (req, res, next) => {
             throw badRequest('published must be true or false');
         const current = await prisma.event.findUniqueOrThrow({ where: { id: String(req.params.id) } });
         if (parsed.data.published) {
-            if (current.category === 'cultural' && current.culturalStatus !== 'approved') {
-                throw badRequest('Cultural events need Rhoddo approval before they can be published');
-            }
+            if (current.reviewStatus === 'pending')
+                throw badRequest(IN_REVIEW_MESSAGE);
+            if (current.reviewStatus === 'rejected')
+                throw badRequest(REJECTED_MESSAGE);
             if (!current.published && eventHasEnded(current.date, current.endDate)) {
                 throw badRequest(EVENT_ENDED_MESSAGE);
             }
@@ -647,14 +668,15 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
         if (category !== current.category && (await confirmedBookingCount(current.id)) > 0) {
             throw conflict("The category can't change once tickets have been sold");
         }
-        const culturalStatus = culturalStatusAfterHostEdit({
-            category,
-            previousCategory: current.category,
-            previousStatus: current.culturalStatus,
-            titleChanged: d.title !== undefined && d.title !== current.title,
-        });
+        // Older events get a link name the first time they're saved.
+        const slug = d.slug
+            ? cleanSlugInput(d.slug)
+            : current.slug ?? (await uniqueSlugFromTitle(prisma, d.title ?? current.title));
+        if (d.slug)
+            await assertSlugFree(prisma, slug, current.id);
+        const reviewStatus = reviewStatusAfterHostEdit(current.reviewStatus);
         const wantsPublished = d.published ?? current.published;
-        const published = culturalStatus === 'approved' && org.status === 'approved' ? wantsPublished : false;
+        const published = reviewStatus === 'approved' && org.status === 'approved' ? wantsPublished : false;
         if (published && !current.published) {
             const date = d.date !== undefined ? new Date(d.date) : current.date;
             const endDate = d.endDate !== undefined ? new Date(d.endDate) : current.endDate;
@@ -682,8 +704,9 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
                     ...(d.priceFromINR !== undefined && { priceFromINR: d.priceFromINR }),
                     ...(d.about !== undefined && { about: d.about }),
                     ...(d.tags !== undefined && { tags: toJson(d.tags) }),
+                    slug,
                     published,
-                    culturalStatus,
+                    reviewStatus,
                 },
             });
             if (d.tiers)
@@ -728,6 +751,104 @@ organizerRouter.get('/bookings', async (req, res, next) => {
             orderBy: { createdAt: 'desc' },
         });
         res.json({ bookings: bookings.map(serializeBooking) });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+// ---------- Registration form ----------
+organizerRouter.put('/events/:id/form', async (req, res, next) => {
+    try {
+        const org = await loadApprovedOrganizer(req.auth.sub);
+        const event = await assertEventOwned(org.id, String(req.params.id));
+        const parsed = eventFormInputSchema.safeParse(req.body);
+        if (!parsed.success)
+            throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid form');
+        const d = parsed.data;
+        const form = await prisma.$transaction(async (tx) => {
+            // Locks the event so a sale can't slip in between the check and the save.
+            await tx.$queryRaw `SELECT id FROM "Event" WHERE id = ${event.id} FOR UPDATE`;
+            const existing = await tx.eventForm.findUnique({ where: { eventId: event.id } });
+            const sold = await tx.booking.count({
+                where: { eventId: event.id, status: { in: ['confirmed', 'pending', 'needs_refund'] } },
+            });
+            if (sold > 0)
+                assertFormChangeKeepsAnswers(existing ? parseStoredForm(existing) : null, d);
+            const data = {
+                name: d.name,
+                description: d.description,
+                perTicket: d.perTicket,
+                fields: JSON.stringify(d.fields),
+            };
+            return tx.eventForm.upsert({
+                where: { eventId: event.id },
+                create: { ...data, eventId: event.id },
+                update: data,
+            });
+        });
+        res.json({ form: serializeEventForm(form) });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+organizerRouter.delete('/events/:id/form', async (req, res, next) => {
+    try {
+        const org = await loadApprovedOrganizer(req.auth.sub);
+        const event = await assertEventOwned(org.id, String(req.params.id));
+        await prisma.$transaction(async (tx) => {
+            await tx.$queryRaw `SELECT id FROM "Event" WHERE id = ${event.id} FOR UPDATE`;
+            const existing = await tx.eventForm.findUnique({ where: { eventId: event.id } });
+            if (!existing)
+                return;
+            const sold = await tx.booking.count({
+                where: { eventId: event.id, status: { in: ['confirmed', 'pending', 'needs_refund'] } },
+            });
+            if (sold > 0)
+                assertFormChangeKeepsAnswers(parseStoredForm(existing), null);
+            await tx.eventForm.delete({ where: { id: existing.id } });
+        });
+        res.json({ ok: true });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+/** Every attendee's answers as a spreadsheet, one row per person. */
+export async function formResponsesCsv(eventId) {
+    const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId }, include: { form: true } });
+    const bookings = await prisma.booking.findMany({
+        where: { eventId, status: { in: VISIBLE_BOOKING_STATUSES } },
+        include: { tier: true, user: true },
+        orderBy: { createdAt: 'asc' },
+    });
+    const form = event.form
+        ? parseStoredForm(event.form)
+        : { name: 'Attendees', description: '', perTicket: false, fields: [] };
+    const csv = answersToCsv(form, bookings.map((b) => ({
+        orderNo: b.orderNo,
+        createdAt: b.createdAt,
+        status: b.status,
+        qty: b.qty,
+        tierName: b.tier.name,
+        buyerName: b.user.name,
+        buyerEmail: b.user.email,
+        buyerPhone: b.contactPhone ?? b.user.phone,
+        formAnswers: b.formAnswers,
+    })));
+    const slug = event.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'event';
+    return { csv, filename: `${slug}-registrations.csv` };
+}
+organizerRouter.get('/events/:id/form-responses.csv', async (req, res, next) => {
+    try {
+        const org = await loadApprovedOrganizer(req.auth.sub);
+        const event = await assertEventOwned(org.id, String(req.params.id));
+        const { csv, filename } = await formResponsesCsv(event.id);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.setHeader('Cache-Control', 'no-store');
+        // The byte-order mark makes Excel read ₹ and non-English names correctly.
+        res.send('\uFEFF' + csv);
     }
     catch (err) {
         next(err);
@@ -857,23 +978,23 @@ organizerRouter.get('/fees', async (req, res, next) => {
     }
 });
 // ---------- Fee preview (used by host UI when creating tiers) ----------
-organizerRouter.get('/fee-preview', (req, res, next) => {
+organizerRouter.get('/fee-preview', async (req, res, next) => {
     try {
-        const category = typeof req.query.category === 'string' ? req.query.category : 'food';
-        const price = typeof req.query.price === 'string' ? Number(req.query.price) : 0;
-        const alwaysFree = isAlwaysFreeCategory(category) || price <= 0;
-        const perTicket = alwaysFree ? 0 : PER_TICKET_FEE_INR;
+        const org = await loadApprovedOrganizer(req.auth.sub);
+        const price = typeof req.query.price === 'string' ? Math.max(0, Number(req.query.price) || 0) : 0;
+        let eventPercent = null;
+        if (typeof req.query.eventId === 'string' && req.query.eventId) {
+            eventPercent = (await assertEventOwned(org.id, req.query.eventId)).commissionPercent;
+        }
+        const commissionPercent = effectiveCommissionPercent(eventPercent, org.commissionPercent);
+        const feeINR = computeBookingFee(price, commissionPercent);
         res.json({
-            category,
             ticketPriceINR: price,
-            perTicketFeeINR: perTicket,
-            alwaysFree,
-            rule: {
-                freeTicketAllowance: FREE_TICKET_ALLOWANCE,
-                perTicketINR: PER_TICKET_FEE_INR,
-                appliesAboveTickets: SMALL_EVENT_MAX_TICKETS,
-            },
-            hostKeepsINR: Math.max(0, price - perTicket),
+            commissionPercent,
+            // Until an admin sets a rate, the host is told the fee isn't final.
+            rateSet: eventPercent !== null || org.commissionPercent !== null,
+            feeINR,
+            hostKeepsINR: Math.max(0, price - feeINR),
         });
     }
     catch (err) {

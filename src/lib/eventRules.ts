@@ -1,11 +1,11 @@
 // Rules for editing events that may already have ticket sales, and for the
-// review that cultural events need before they can go live.
+// one-time admin review every host event needs before it can go live.
 
 import type { Prisma } from '@prisma/client';
 import { badRequest, conflict } from './errors.js';
 import { toJson } from './serialize.js';
 
-export type CulturalStatus = 'pending' | 'approved' | 'rejected';
+export type ReviewStatus = 'pending' | 'approved' | 'rejected';
 
 export type TierInput = {
   id?: string;
@@ -61,7 +61,6 @@ export async function syncEventTiers(
   }
 }
 
-/** Cultural events are fee-free, so a host's own label needs an admin's approval. */
 /** True once an event's last day has passed. Used to stop past events going live. */
 export function eventHasEnded(date: Date, endDate: Date | null): boolean {
   return (endDate ?? date).getTime() < Date.now();
@@ -69,15 +68,13 @@ export function eventHasEnded(date: Date, endDate: Date | null): boolean {
 
 export const EVENT_ENDED_MESSAGE = "This event's date has passed. Change the date to publish it.";
 
-export function culturalStatusAfterHostEdit(args: {
-  category: string;
-  previousCategory: string | null;
-  previousStatus: CulturalStatus;
-  titleChanged: boolean;
-}): CulturalStatus {
-  const { category, previousCategory, previousStatus, titleChanged } = args;
-  if (category !== 'cultural') return 'approved';
-  const needsReview =
-    previousCategory !== 'cultural' || previousStatus !== 'approved' || titleChanged;
-  return needsReview ? 'pending' : 'approved';
+/**
+ * An event is reviewed once. Later edits keep its approval, but editing a rejected
+ * event sends it back for review.
+ */
+export function reviewStatusAfterHostEdit(previous: ReviewStatus): ReviewStatus {
+  return previous === 'rejected' ? 'pending' : previous;
 }
+
+export const IN_REVIEW_MESSAGE = 'Rhoddo is reviewing this event. It can go live once approved.';
+export const REJECTED_MESSAGE = 'Rhoddo did not approve this event. Edit it to send it for review again.';

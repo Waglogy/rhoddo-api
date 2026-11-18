@@ -4,12 +4,14 @@ import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import { badRequest, conflict, HttpError, notFound } from '../lib/errors.js';
 import { serializeBooking } from '../lib/serialize.js';
+import { assertUserAcceptedTerms } from '../lib/legal.js';
 import {
   HOLD_MINUTES,
   MAX_ACTIVE_HOLDS_PER_USER,
   holdSeats,
   prepareSale,
   releaseHold,
+  rememberCheckoutEmail,
 } from '../lib/bookingFlow.js';
 import { abandonCheckout, hostKeys, keysForBooking, settlePayment, type SettleResult } from '../lib/payments.js';
 import { createOrder, isValidCheckoutSignature } from '../lib/razorpay.js';
@@ -22,6 +24,9 @@ const createOrderSchema = z.object({
   tierId: z.string(),
   qty: z.number().int().min(1).max(10),
   promoCode: z.string().trim().optional(),
+  formAnswers: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  email: z.string().trim().pipe(z.union([z.literal(''), z.email('Enter a valid email').max(200)])).optional(),
+  phone: z.string().trim().max(20).optional(),
 });
 
 // POST /payments/create-order: holds the seats and opens a Razorpay order on the host's account.
@@ -30,6 +35,7 @@ paymentsRouter.post('/create-order', async (req, res, next) => {
     const parsed = createOrderSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const userId = req.auth!.sub;
+    await assertUserAcceptedTerms(userId);
 
     const sale = await prepareSale(parsed.data);
     if (sale.total <= 0) throw conflict('These tickets are free, so no payment is needed');
@@ -42,6 +48,7 @@ paymentsRouter.post('/create-order', async (req, res, next) => {
       throw new HttpError(429, 'You have checkouts in progress. Finish them or try again in a few minutes.');
     }
 
+    await rememberCheckoutEmail(userId, parsed.data.email);
     const holdExpiresAt = new Date(Date.now() + HOLD_MINUTES * 60 * 1000);
     const booking = await prisma.$transaction((tx) =>
       holdSeats(tx, sale, { userId, qty: parsed.data.qty, holdExpiresAt }),

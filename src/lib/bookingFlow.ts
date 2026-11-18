@@ -7,8 +7,11 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
 import { badRequest, conflict, notFound } from './errors.js';
 import { eventHasEnded } from './eventRules.js';
-import { computeBookingFee } from './fees.js';
+import { computeBookingFee, effectiveCommissionPercent } from './fees.js';
+import { parseStoredForm, validateFormAnswers } from './eventForms.js';
 import { sendPushToUser } from './push.js';
+import { sendBookingConfirmationEmail } from './bookingEmail.js';
+import { parseIndianPhone } from './phoneOtp.js';
 
 type Tx = Prisma.TransactionClient;
 
@@ -24,23 +27,34 @@ export type SaleInput = {
   tierId: string;
   qty: number;
   promoCode?: string;
+  /** Answers to the event's registration form: one set per booking, or one per ticket. */
+  formAnswers?: unknown;
+  /** Where to send the confirmation, for buyers with no email on their profile. */
+  email?: string;
+  /** Mobile number typed on the website, for the host. Not verified. */
+  phone?: string;
 };
 
 /** Everything that decides whether this sale may happen, and what it costs. */
 export async function prepareSale(input: SaleInput) {
   const tier = await prisma.ticketTier.findUnique({
     where: { id: input.tierId },
-    include: { event: { include: { venue: { include: { organizer: true } } } } },
+    include: { event: { include: { form: true, venue: { include: { organizer: true } } } } },
   });
   if (!tier || tier.eventId !== input.eventId) throw notFound('Tier not found for this event');
   const { event } = tier;
-  if (!event.published) throw notFound('Event not found');
+  if (!event.published || event.reviewStatus !== 'approved') throw notFound('Event not found');
   if (eventHasEnded(event.date, event.endDate)) throw conflict('This event has already ended');
   const organizer = event.venue.organizer;
   if (organizer && organizer.status !== 'approved') {
     throw conflict("This event isn't taking bookings right now");
   }
   if (tier.capacity - tier.sold < input.qty) throw conflict('Not enough tickets left');
+  const formAnswers = validateFormAnswers(
+    event.form ? parseStoredForm(event.form) : null,
+    input.qty,
+    input.formAnswers,
+  );
 
   const subtotal = tier.priceINR * input.qty;
   let discount = 0;
@@ -71,6 +85,9 @@ export async function prepareSale(input: SaleInput) {
     subtotal,
     discount,
     promoCodeId,
+    formAnswers,
+    contactEmail: input.email?.trim().toLowerCase() || null,
+    contactPhone: input.phone?.trim() ? parseIndianPhone(input.phone) : null,
     total: Math.max(0, subtotal - discount), // what the buyer pays, with no fee on top
   };
 }
@@ -114,54 +131,30 @@ export async function holdSeats(
       eventId: sale.event.id,
       tierId: sale.tier.id,
       promoCodeId: sale.promoCodeId,
+      formAnswers: sale.formAnswers ? JSON.stringify(sale.formAnswers) : null,
+      contactEmail: sale.contactEmail,
+      contactPhone: sale.contactPhone,
     },
   });
 }
 
 /**
- * Turns a pending booking into a confirmed one: works out Rhoddo's fee, uses free
- * tickets and issues the tickets. Fees are worked out here, not when seats are
- * held, so abandoned checkouts never affect a host's bill.
+ * Turns a pending booking into a confirmed one: works out Rhoddo's fee and issues
+ * the tickets. Fees are worked out here, not when seats are held, so abandoned
+ * checkouts never affect a host's bill.
  */
 export async function finaliseBooking(tx: Tx, bookingId: string, paymentId: string | null) {
   const booking = await tx.booking.findUniqueOrThrow({
     where: { id: bookingId },
-    include: { event: { include: { venue: true } } },
+    include: { event: { include: { venue: { include: { organizer: true } } } } },
   });
-  const organizerId = booking.event.venue.organizerId;
+  const organizer = booking.event.venue.organizer;
 
-  let platformFeeINR = 0;
-  let freeTicketsUsed = 0;
-  if (organizerId) {
-    // One sale at a time per host, so simultaneous sales can't spend the same free
-    // ticket or miss the moment an event passes 10 tickets.
-    await tx.$queryRaw`SELECT id FROM "Organizer" WHERE id = ${organizerId} FOR UPDATE`;
-    const org = await tx.organizer.findUniqueOrThrow({
-      where: { id: organizerId },
-      select: { freeTicketsRemaining: true },
-    });
-    const sold = await tx.booking.aggregate({
-      where: { eventId: booking.eventId, status: 'confirmed', total: { gt: 0 } },
-      _sum: { qty: true, freeTicketsUsed: true, platformFeeINR: true },
-    });
-    ({ platformFeeINR, freeTicketsUsed } = computeBookingFee({
-      category: booking.event.category,
-      bookingTotalINR: booking.total,
-      qty: booking.qty,
-      organizerFreeRemaining: org.freeTicketsRemaining,
-      history: {
-        ticketsSold: sold._sum.qty ?? 0,
-        freeTicketsUsed: sold._sum.freeTicketsUsed ?? 0,
-        feesRecordedINR: sold._sum.platformFeeINR ?? 0,
-      },
-    }));
-    if (freeTicketsUsed > 0) {
-      await tx.organizer.update({
-        where: { id: organizerId },
-        data: { freeTicketsRemaining: { decrement: freeTicketsUsed } },
-      });
-    }
-  }
+  // Rhoddo's own venues pay no fee.
+  const commissionPercent = organizer
+    ? effectiveCommissionPercent(booking.event.commissionPercent, organizer.commissionPercent)
+    : 0;
+  const platformFeeINR = computeBookingFee(booking.total, commissionPercent);
 
   await tx.ticket.createMany({
     data: Array.from({ length: booking.qty }).map(() => ({
@@ -177,7 +170,7 @@ export async function finaliseBooking(tx: Tx, bookingId: string, paymentId: stri
       status: 'confirmed',
       holdExpiresAt: null,
       platformFeeINR,
-      freeTicketsUsed,
+      commissionPercent,
       payoutINR: Math.max(0, booking.total - platformFeeINR),
       ...(paymentId && { paymentRef: paymentId, razorpayPaymentId: paymentId }),
     },
@@ -227,7 +220,22 @@ export async function retakeSeats(
   return true;
 }
 
-/** Tells the buyer their tickets are ready. A push failure never affects the sale. */
+/**
+ * Saves an email given at checkout to the buyer's profile, when they have none and no
+ * other account uses it. Best effort: the booking keeps its own copy either way.
+ */
+export async function rememberCheckoutEmail(userId: string, email: string | undefined) {
+  const clean = email?.trim().toLowerCase();
+  if (!clean) return;
+  try {
+    const taken = await prisma.user.findUnique({ where: { email: clean }, select: { id: true } });
+    if (!taken) await prisma.user.updateMany({ where: { id: userId, email: null }, data: { email: clean } });
+  } catch {
+    // Someone else claimed it at the same moment. Not worth failing over.
+  }
+}
+
+/** Tells the buyer their tickets are ready. A push or email failure never affects the sale. */
 export function notifyBookingConfirmed(booking: {
   id: string;
   userId: string;
@@ -248,4 +256,5 @@ export function notifyBookingConfirmed(booking: {
     body: `${booking.qty} × ${tierName} for ${booking.event.title} on ${when}. Show the QR at the gate.`,
     data: { route: `/ticket/${booking.id}`, bookingId: booking.id },
   }).catch((e) => console.error('[push] booking_confirmed', e));
+  void sendBookingConfirmationEmail(booking.id);
 }

@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { HOST_TERMS_VERSION, hostHasAcceptedTerms, recordTermsAcceptance, userHasAcceptedTerms } from '../lib/legal.js';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { OAuth2Client } from 'google-auth-library';
@@ -9,6 +10,7 @@ import { sendPushToUser } from '../lib/push.js';
 import { OTP_TTL_SECONDS } from '../lib/otp.js';
 import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp, assertPhoneFreeForHost } from '../lib/phoneOtp.js';
 import { assertNotLockedOut, clearLoginFailures, recordLoginFailure } from '../lib/loginThrottle.js';
+import { parseEmail, sendEmailOtp, userForVerifiedEmail, verifyEmailOtp } from '../lib/emailOtp.js';
 
 export const authRouter = Router();
 
@@ -56,7 +58,7 @@ authRouter.post('/register', async (req, res, next) => {
     const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
     res.status(201).json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone, termsAccepted: userHasAcceptedTerms(user) },
     });
   } catch (err) {
     next(err);
@@ -78,7 +80,7 @@ authRouter.post('/login', async (req, res, next) => {
     const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone, termsAccepted: userHasAcceptedTerms(user) },
     });
   } catch (err) {
     next(err);
@@ -158,18 +160,23 @@ authRouter.post('/google', async (req, res, next) => {
     // 1) Try to find by googleSub (returning Google user).
     let user = await prisma.user.findUnique({ where: { googleSub } });
 
-    // 2) Otherwise try to link an existing account by email.
+    // 2) Otherwise link an existing account with the same email, but only when both
+    //    sides have verified it. Emails typed into a profile or at checkout aren't
+    //    verified, and linking on those would let someone put another person's email
+    //    on their own account and receive that person's Google sign-in.
+    let emailForNewUser: string | null = email;
     if (!user && email) {
       const existing = await prisma.user.findUnique({ where: { email } });
-      if (existing) {
+      if (existing && emailVerified && existing.emailVerified) {
         user = await prisma.user.update({
           where: { id: existing.id },
-          data: {
-            googleSub,
-            avatarUrl: existing.avatarUrl ?? avatarUrl,
-            emailVerified: existing.emailVerified || emailVerified,
-          },
+          data: { googleSub, avatarUrl: existing.avatarUrl ?? avatarUrl },
         });
+      } else if (existing && emailVerified) {
+        // Google has proved who owns this address, so it moves to their Google account.
+        await prisma.user.update({ where: { id: existing.id }, data: { email: null } });
+      } else if (existing) {
+        emailForNewUser = null;
       }
     }
 
@@ -178,7 +185,7 @@ authRouter.post('/google', async (req, res, next) => {
       user = await prisma.user.create({
         data: {
           googleSub,
-          email,
+          email: emailForNewUser,
           name,
           avatarUrl,
           emailVerified,
@@ -198,7 +205,7 @@ authRouter.post('/google', async (req, res, next) => {
     });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone, termsAccepted: userHasAcceptedTerms(user) },
     });
   } catch (err) {
     next(err);
@@ -272,7 +279,38 @@ authRouter.post('/otp/verify', async (req, res, next) => {
     });
     res.json({
       token,
-      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone },
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone, termsAccepted: userHasAcceptedTerms(user) },
+      isNewUser,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- Email codes (registration on the website) ----------
+
+authRouter.post('/email-otp/request', async (req, res, next) => {
+  try {
+    const email = parseEmail(req.body?.email);
+    await sendEmailOtp(email);
+    res.json({ ok: true, email, expiresInSeconds: OTP_TTL_SECONDS });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/email-otp/verify', async (req, res, next) => {
+  try {
+    const email = parseEmail(req.body?.email);
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (!/^\d{6}$/.test(code)) throw badRequest('6-digit code required');
+    await verifyEmailOtp(email, code);
+
+    const { user, isNewUser } = await userForVerifiedEmail(email);
+    const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
+    res.json({
+      token,
+      user: { id: user.id, email: user.email, name: user.name, gender: user.gender, avatar: user.avatar, phone: user.phone, termsAccepted: userHasAcceptedTerms(user) },
       isNewUser,
     });
   } catch (err) {
@@ -288,6 +326,7 @@ const organizerRegisterSchema = z.object({
   businessName: z.string().min(1).max(120),
   password: z.string().min(8).max(100),
   phone: z.string().min(1, 'Mobile number is required'),
+  acceptTerms: z.literal(true, { error: 'Please accept the Host Terms to create an account' }),
 });
 
 authRouter.post('/organizer/register', async (req, res, next) => {
@@ -305,8 +344,9 @@ authRouter.post('/organizer/register', async (req, res, next) => {
 
     const passwordHash = await bcrypt.hash(password, 10);
     const organizer = await prisma.organizer.create({
-      data: { email, name, businessName, phone, passwordHash },
+      data: { email, name, businessName, phone, passwordHash, termsVersion: HOST_TERMS_VERSION, termsAcceptedAt: new Date() },
     });
+    await recordTermsAcceptance('host', organizer.id, req);
 
     const token = signToken({
       sub: organizer.id,
@@ -323,7 +363,8 @@ authRouter.post('/organizer/register', async (req, res, next) => {
         phone: organizer.phone,
         phoneVerified: organizer.phoneVerified,
         status: organizer.status,
-        freeTicketsRemaining: organizer.freeTicketsRemaining,
+        commissionPercent: organizer.commissionPercent,
+        termsAccepted: hostHasAcceptedTerms(organizer),
       },
     });
   } catch (err) {
@@ -430,7 +471,8 @@ authRouter.post('/organizer/login', async (req, res, next) => {
         phone: organizer.phone,
         phoneVerified: organizer.phoneVerified,
         status: organizer.status,
-        freeTicketsRemaining: organizer.freeTicketsRemaining,
+        commissionPercent: organizer.commissionPercent,
+        termsAccepted: hostHasAcceptedTerms(organizer),
       },
     });
   } catch (err) {

@@ -12,24 +12,27 @@ datasource db {
 // ---------- Users & Admins ----------
 
 model User {
-  id            String    @id @default(cuid())
-  email         String?   @unique
-  name          String
-  gender        String?               // "male" | "female"
-  phone         String?   @unique
-  passwordHash  String?
-  googleSub     String?   @unique
-  avatar        String?               // local avatar key e.g. "boy2", "girl1"
-  avatarUrl     String?               // external avatar URL (Google etc.)
-  emailVerified Boolean   @default(false)
-  phoneVerified Boolean   @default(false)
+  id              String    @id @default(cuid())
+  email           String?   @unique
+  name            String
+  gender          String? // "male" | "female"
+  phone           String?   @unique
+  passwordHash    String?
+  googleSub       String?   @unique
+  avatar          String? // local avatar key e.g. "boy2", "girl1"
+  avatarUrl       String? // external avatar URL (Google etc.)
+  emailVerified   Boolean   @default(false)
+  phoneVerified   Boolean   @default(false)
   // Per-user notification preferences. JSON blob so we can evolve the
   // shape (add topics, quiet hours, per-channel caps) without a migration
   // every time. See backend/src/lib/notifPrefs.ts for the parsed type.
   // Empty string means "not set yet" → code falls back to defaults.
-  notifPrefs    String    @default("")
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  notifPrefs      String    @default("")
+  // The version of the user Terms they accepted, and when. See lib/legal.ts
+  termsVersion    String?
+  termsAcceptedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   bookings      Booking[]
   savedEvents   SavedEvent[]
@@ -43,8 +46,8 @@ model User {
 // multiple rows — phone + tablet, or same phone across reinstalls.
 model DeviceToken {
   id        String   @id @default(cuid())
-  token     String   @unique               // ExponentPushToken[...]
-  platform  String                          // "ios" | "android"
+  token     String   @unique // ExponentPushToken[...]
+  platform  String // "ios" | "android"
   userId    String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   lastSeen  DateTime @default(now())
@@ -57,18 +60,18 @@ model DeviceToken {
 // inbox, for fatigue scoring later, and to debug misses. Transactional sends
 // are logged the same way as nudges so the user sees them in the inbox.
 model NotificationLog {
-  id        String    @id @default(cuid())
-  userId    String
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  kind      String                              // "booking_confirmed" | "check_in" | "nudge" | "reminder" | "digest" | "weather" | "festival"
-  title     String
-  body      String
-  data      String    @default("{}")            // JSON payload (deep-link route, eventId, etc.)
-  eventId   String?                             // denormalised for quick filtering
-  score     Float?                              // set by scorer for non-transactional sends
-  sentAt    DateTime  @default(now())
-  readAt    DateTime?
-  openedAt  DateTime?                           // when the user tapped it
+  id       String    @id @default(cuid())
+  userId   String
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind     String // "booking_confirmed" | "check_in" | "nudge" | "reminder" | "digest" | "weather" | "festival"
+  title    String
+  body     String
+  data     String    @default("{}") // JSON payload (deep-link route, eventId, etc.)
+  eventId  String? // denormalised for quick filtering
+  score    Float? // set by scorer for non-transactional sends
+  sentAt   DateTime  @default(now())
+  readAt   DateTime?
+  openedAt DateTime? // when the user tapped it
 
   @@index([userId, sentAt])
 }
@@ -87,6 +90,19 @@ model OtpRequest {
   @@index([phone, createdAt])
 }
 
+// Sign-in codes sent by email, for registering on the website. See lib/emailOtp.ts
+model EmailOtpRequest {
+  id        String   @id @default(cuid())
+  email     String
+  codeHash  String
+  attempts  Int      @default(0)
+  expiresAt DateTime
+  consumed  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([email, createdAt])
+}
+
 model Admin {
   id           String   @id @default(cuid())
   email        String   @unique
@@ -99,30 +115,36 @@ model Admin {
 // ---------- Organizers (host businesses listing on Rhoddo) ----------
 
 model Organizer {
-  id            String   @id @default(cuid())
-  email         String   @unique
-  name          String                    // contact person
-  businessName  String                    // public-facing brand
-  phone         String?
-  phoneVerified Boolean  @default(false)     // confirmed by OTP, or by an admin after calling them
-  passwordHash  String
-  status        String   @default("pending") // pending | approved | suspended
+  id                   String    @id @default(cuid())
+  email                String    @unique
+  name                 String // contact person
+  businessName         String // public-facing brand
+  phone                String?
+  phoneVerified        Boolean   @default(false) // confirmed by OTP, or by an admin after calling them
+  passwordHash         String
+  status               String    @default("pending") // pending | approved | suspended
   // Payout (encrypt at rest in production)
-  payoutAccountName String?
-  payoutAccountNo   String?
-  payoutIfsc        String?
+  payoutAccountName    String?
+  payoutAccountNo      String?
+  payoutIfsc           String?
   // The host's own Razorpay account. Buyers' money goes straight to it.
   razorpayKeyId        String?
-  razorpayKeySecretEnc String?          // AES-256-GCM, see lib/secretBox.ts. Never send this to any client.
+  razorpayKeySecretEnc String? // AES-256-GCM, see lib/secretBox.ts. Never send this to any client.
   razorpayKeysAddedAt  DateTime?
-  // Free allowance — a host's first 30 paid tickets carry no Rhoddo fee
-  freeTicketsRemaining Int @default(30)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-  approvedAt    DateTime?
+  // Rhoddo's cut of each booking, in percent (e.g. 7.5). Set by an admin when approving
+  // the host, and used as the starting rate for each of their events. See lib/fees.ts
+  commissionPercent    Float?
+  // The version of the Host Terms they accepted, and when. See lib/legal.ts
+  termsVersion         String?
+  termsAcceptedAt      DateTime?
+  // Legacy: the old "first 30 tickets free" allowance. No longer used for fees.
+  freeTicketsRemaining Int       @default(30)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+  approvedAt           DateTime?
 
-  venues        Venue[]
-  feePayments   FeePayment[]
+  venues      Venue[]
+  feePayments FeePayment[]
 }
 
 // What events are grouped by. Events store the key, which never changes.
@@ -131,7 +153,7 @@ model Category {
   key       String   @unique
   label     String
   subtitle  String
-  image     String?                       // empty = the app's built-in artwork
+  image     String? // empty = the app's built-in artwork
   icon      String   @default("sparkles")
   tint      String   @default("#D1364B")
   position  Int      @default(0)
@@ -148,26 +170,26 @@ model PromoSlide {
   image     String
   title     String
   subtitle  String?
-  position  Int       @default(0)         // lower comes first
+  position  Int       @default(0) // lower comes first
   active    Boolean   @default(true)
   startsAt  DateTime?
   endsAt    DateTime?
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
 
-  eventId   String?
-  event     Event?    @relation(fields: [eventId], references: [id], onDelete: SetNull)
+  eventId String?
+  event   Event?  @relation(fields: [eventId], references: [id], onDelete: SetNull)
 
   @@index([active, position])
 }
 
 // A Rhoddo fee payment from a host, recorded by hand by an admin.
 model FeePayment {
-  id          String    @id @default(cuid())
-  amountINR   Int
-  note        String?
-  paidAt      DateTime  @default(now())
-  recordedBy  String    // admin id
+  id         String   @id @default(cuid())
+  amountINR  Int
+  note       String?
+  paidAt     DateTime @default(now())
+  recordedBy String // admin id
 
   organizerId String
   organizer   Organizer @relation(fields: [organizerId], references: [id], onDelete: Restrict)
@@ -178,23 +200,23 @@ model FeePayment {
 // ---------- Venues ----------
 
 model Venue {
-  id         String   @id @default(cuid())
-  name       String
-  kind       String   // "restaurant" | "resort" | "hall" | "monastery" | "outdoor"
-  district   String   // Gangtok, Pelling, ...
-  address    String
-  image      String
-  cover      String
-  rating     Float    @default(4.5)
-  blurb      String
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  id        String   @id @default(cuid())
+  name      String
+  kind      String // "restaurant" | "resort" | "hall" | "monastery" | "outdoor"
+  district  String // Gangtok, Pelling, ...
+  address   String
+  image     String
+  cover     String
+  rating    Float    @default(4.5)
+  blurb     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // Ownership — null = platform/admin-owned (legacy seed venues)
   organizerId String?
   organizer   Organizer? @relation(fields: [organizerId], references: [id], onDelete: SetNull)
 
-  events     Event[]
+  events Event[]
 
   @@index([organizerId])
 }
@@ -202,134 +224,162 @@ model Venue {
 // ---------- Events & Ticket Tiers ----------
 
 model Event {
-  id            String       @id @default(cuid())
-  title         String
-  tagline       String
-  category      String       // "music" | "food" | "cultural" | "resort" | "adventure" | "festival"
-  district      String
-  date          DateTime
-  endDate       DateTime?
-  hostName      String
-  image         String
-  gallery       String       @default("[]") // JSON array of URLs
-  colorHint     String       @default("#C8402B")
-  priceFromINR  Int
-  about         String
-  tags          String       @default("[]") // JSON array
-  attendees     Int          @default(0)
-  rating        Float?
-  published     Boolean      @default(true)
-  showFirstRank Int?                       // set by admins: higher comes first in the app, null = normal order
-  culturalStatus String      @default("approved") // pending | approved | rejected. Only matters for cultural events
-  createdAt     DateTime     @default(now())
-  updatedAt     DateTime     @updatedAt
+  id                String    @id @default(cuid())
+  title             String
+  // Short link name for rhoddo.com/r/<slug>. See lib/eventSlug.ts. Older events may have none.
+  slug              String?   @unique
+  tagline           String
+  category          String // "music" | "food" | "cultural" | "resort" | "adventure" | "festival"
+  district          String
+  date              DateTime
+  endDate           DateTime?
+  hostName          String
+  image             String
+  gallery           String    @default("[]") // JSON array of URLs
+  colorHint         String    @default("#C8402B")
+  priceFromINR      Int
+  about             String
+  tags              String    @default("[]") // JSON array
+  attendees         Int       @default(0)
+  rating            Float?
+  published         Boolean   @default(true)
+  showFirstRank     Int? // set by admins: higher comes first in the app, null = normal order
+  // pending | approved | rejected. Every host event is reviewed once by an admin before it
+  // can go live. Stored in the old culturalStatus column, which held the same values.
+  reviewStatus      String    @default("approved") @map("culturalStatus")
+  commissionPercent Float? // Rhoddo's cut of each booking, set by the admin who approves the event
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
-  promoSlides   PromoSlide[]
-  venueId       String
-  venue         Venue        @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  promoSlides PromoSlide[]
+  form        EventForm?
+  venueId     String
+  venue       Venue        @relation(fields: [venueId], references: [id], onDelete: Cascade)
 
-  tiers         TicketTier[]
-  bookings      Booking[]
-  savedBy       SavedEvent[]
-  promoCodes    PromoCode[]
+  tiers      TicketTier[]
+  bookings   Booking[]
+  savedBy    SavedEvent[]
+  promoCodes PromoCode[]
 
   @@index([category])
   @@index([district])
   @@index([date])
 }
 
+// ---------- Registration forms ----------
+// A host's own questions, which buyers answer at checkout before paying.
+// See lib/eventForms.ts
+
+model EventForm {
+  id          String   @id @default(cuid())
+  name        String
+  description String   @default("")
+  perTicket   Boolean  @default(false) // true = asked for every ticket, false = once per booking
+  fields      String   @default("[]") // JSON array of FormField
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  eventId String @unique
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+}
+
 // ---------- Promo Codes ----------
 // Organizer-owned, scoped to a single event.
 
 model PromoCode {
-  id           String   @id @default(cuid())
-  code         String                    // case-insensitive, unique per event
-  kind         String   @default("percent") // percent | flat
-  amount       Int                       // % (0-100) or INR off
-  maxRedemptions Int?                    // null = unlimited
-  redeemedCount  Int    @default(0)
-  startsAt     DateTime?
-  endsAt       DateTime?
-  active       Boolean  @default(true)
-  createdAt    DateTime @default(now())
+  id             String    @id @default(cuid())
+  code           String // case-insensitive, unique per event
+  kind           String    @default("percent") // percent | flat
+  amount         Int // % (0-100) or INR off
+  maxRedemptions Int? // null = unlimited
+  redeemedCount  Int       @default(0)
+  startsAt       DateTime?
+  endsAt         DateTime?
+  active         Boolean   @default(true)
+  createdAt      DateTime  @default(now())
 
-  eventId      String
-  event        Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
-  bookings     Booking[]
+  bookings Booking[]
 
   @@unique([eventId, code])
   @@index([eventId])
 }
 
 model TicketTier {
-  id        String   @id @default(cuid())
-  name      String
-  priceINR  Int
-  perks     String   @default("[]") // JSON array
-  capacity  Int      @default(100)
-  sold      Int      @default(0)
+  id       String @id @default(cuid())
+  name     String
+  priceINR Int
+  perks    String @default("[]") // JSON array
+  capacity Int    @default(100)
+  sold     Int    @default(0)
 
-  eventId   String
-  event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
-  bookings  Booking[]
-  tickets   Ticket[]
+  bookings Booking[]
+  tickets  Ticket[]
 }
 
 // ---------- Bookings & Tickets ----------
 
 model Booking {
-  id          String   @id @default(cuid())
-  orderNo     String   @unique
-  qty         Int
+  id                      String    @id @default(cuid())
+  orderNo                 String    @unique
+  qty                     Int
   // Money breakdown — all in INR (paise-free, integer rupees)
-  subtotal    Int                           // qty * tier price BEFORE discount
-  discount    Int      @default(0)          // promo code discount applied
-  fee         Int                           // legacy buyer fee (now always 0)
-  platformFeeINR Int   @default(0)          // Rhoddo's fee added by this booking (host pays, NOT buyer). See lib/fees.ts
-  freeTicketsUsed Int  @default(0)          // tickets in this booking covered by the host's free allowance
-  payoutINR   Int      @default(0)          // what the host actually receives = subtotal - discount - platformFeeINR
-  total       Int                           // what the BUYER pays = subtotal - discount  (no convenience fee, ever)
-  paymentRef  String?
-  status      String   @default("confirmed") // pending | confirmed | expired | cancelled | refunded | needs_refund
-  razorpayOrderId   String?
-  razorpayPaymentId String?
-  razorpayKeyId     String?               // the host key this order was opened with
-  holdExpiresAt     DateTime?             // pending bookings reserve seats until this time
-  createdAt   DateTime @default(now())
+  subtotal                Int // qty * tier price BEFORE discount
+  discount                Int       @default(0) // promo code discount applied
+  fee                     Int // legacy buyer fee (now always 0)
+  platformFeeINR          Int       @default(0) // Rhoddo's fee for this booking (host pays, NOT buyer). See lib/fees.ts
+  commissionPercent       Float? // the event's rate when this booking was confirmed
+  freeTicketsUsed         Int       @default(0) // legacy: tickets covered by the old free allowance
+  payoutINR               Int       @default(0) // what the host actually receives = subtotal - discount - platformFeeINR
+  total                   Int // what the BUYER pays = subtotal - discount  (no convenience fee, ever)
+  paymentRef              String?
+  status                  String    @default("confirmed") // pending | confirmed | expired | cancelled | refunded | needs_refund
+  razorpayOrderId         String?
+  razorpayPaymentId       String?
+  razorpayKeyId           String? // the host key this order was opened with
+  holdExpiresAt           DateTime? // pending bookings reserve seats until this time
+  formAnswers             String? // JSON BookingFormAnswers: the event's form as it was, plus the buyer's answers
+  contactEmail            String? // where the confirmation email goes, when given at checkout
+  contactPhone            String? // mobile number typed at checkout on the website, not verified
+  confirmationEmailSentAt DateTime? // set once the confirmation email has been handed to the mail service
+  createdAt               DateTime  @default(now())
 
-  userId      String
-  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  eventId     String
-  event       Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
-  tierId      String
-  tier        TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
+  tierId String
+  tier   TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
 
   promoCodeId String?
   promoCode   PromoCode? @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
 
-  tickets     Ticket[]
+  tickets Ticket[]
 
   @@index([status, createdAt])
   @@index([razorpayOrderId])
 }
 
 model Ticket {
-  id           String    @id @default(cuid())
-  code         String    @unique   // QR payload
-  checkedIn    Boolean   @default(false)
-  checkedInAt  DateTime?            // when it was scanned at the gate
-  checkedInBy  String?              // organizer.id that performed the scan
-  createdAt    DateTime  @default(now())
+  id          String    @id @default(cuid())
+  code        String    @unique // QR payload
+  checkedIn   Boolean   @default(false)
+  checkedInAt DateTime? // when it was scanned at the gate
+  checkedInBy String? // organizer.id that performed the scan
+  createdAt   DateTime  @default(now())
 
-  bookingId    String
-  booking      Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bookingId String
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
 
-  tierId       String
-  tier         TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
+  tierId String
+  tier   TicketTier @relation(fields: [tierId], references: [id], onDelete: Cascade)
 
   @@index([checkedIn])
 }
@@ -340,12 +390,27 @@ model SavedEvent {
   id        String   @id @default(cuid())
   createdAt DateTime @default(now())
 
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  eventId   String
-  event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   @@unique([userId, eventId])
   @@index([userId])
+}
+
+// ---------- Terms acceptance ----------
+// Every acceptance of the Terms or Host Terms, kept as evidence even after newer
+// versions are accepted. User and Organizer hold only the latest.
+model TermsAcceptance {
+  id         String   @id @default(cuid())
+  kind       String // "user" | "host"
+  subjectId  String // User.id or Organizer.id
+  version    String
+  acceptedAt DateTime @default(now())
+  ip         String?
+  userAgent  String?
+
+  @@index([kind, subjectId])
 }

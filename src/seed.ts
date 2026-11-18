@@ -2,7 +2,6 @@ import 'dotenv/config';
 import bcrypt from 'bcryptjs';
 import { prisma } from './db.js';
 import { toJson } from './lib/serialize.js';
-import { FREE_TICKET_ALLOWANCE } from './lib/fees.js';
 
 // Reuse the Sikkim mock content from Phase 1
 
@@ -328,7 +327,7 @@ async function main() {
       passwordHash: await bcrypt.hash(orgPassword, 10),
       status: 'approved',
       approvedAt: new Date(),
-      freeTicketsRemaining: FREE_TICKET_ALLOWANCE,
+      commissionPercent: 8,
     },
   });
   console.log(`  demo organizer → ${orgEmail} / ${orgPassword}`);
