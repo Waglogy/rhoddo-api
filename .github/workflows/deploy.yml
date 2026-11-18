@@ -66,6 +66,15 @@ jobs:
           scp rhoddo-api.tar ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:/tmp/rhoddo-api.tar
 
       - name: Create .env file
+        # Mail settings go through env and printf, so values like "Rhoddo <tickets@rhoddo.com>"
+        # are written as they are instead of being read by the shell.
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_REPLY_TO: ${{ secrets.MAIL_REPLY_TO }}
         run: |
           echo "PORT=${{ secrets.PORT }}" > /tmp/rhoddo.env
           echo "NODE_ENV=production" >> /tmp/rhoddo.env
@@ -82,12 +91,9 @@ jobs:
           echo "GOOGLE_IOS_CLIENT_ID=${{ secrets.GOOGLE_IOS_CLIENT_ID }}" >> /tmp/rhoddo.env
           echo "GOOGLE_ANDROID_CLIENT_ID=${{ secrets.GOOGLE_ANDROID_CLIENT_ID }}" >> /tmp/rhoddo.env
           echo "GOOGLE_EXPO_CLIENT_ID=${{ secrets.GOOGLE_EXPO_CLIENT_ID }}" >> /tmp/rhoddo.env
-          echo "SMTP_HOST=${{ secrets.SMTP_HOST }}" >> /tmp/rhoddo.env
-          echo "SMTP_PORT=${{ secrets.SMTP_PORT }}" >> /tmp/rhoddo.env
-          echo "SMTP_USER=${{ secrets.SMTP_USER }}" >> /tmp/rhoddo.env
-          echo "SMTP_PASS=${{ secrets.SMTP_PASS }}" >> /tmp/rhoddo.env
-          echo "MAIL_FROM=${{ secrets.MAIL_FROM }}" >> /tmp/rhoddo.env
-          echo "MAIL_REPLY_TO=${{ secrets.MAIL_REPLY_TO }}" >> /tmp/rhoddo.env
+          for name in SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS MAIL_FROM MAIL_REPLY_TO; do
+            printf '%s=%s\n' "$name" "${!name}" >> /tmp/rhoddo.env
+          done
 
       - name: Upload .env to server
         run: |
