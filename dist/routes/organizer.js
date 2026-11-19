@@ -12,7 +12,7 @@ import { assertPhoneFreeForHost, parseIndianPhone, sendPhoneOtp, verifyPhoneOtp 
 import { badRequest, conflict, notFound, forbidden } from '../lib/errors.js';
 import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
 import { hostHasAcceptedTerms, recordTermsAcceptance, termsRequired } from '../lib/legal.js';
-import { answersToCsv, assertFormChangeKeepsAnswers, eventFormInputSchema, parseStoredForm, serializeEventForm, } from '../lib/eventForms.js';
+import { answersToTable, assertFormChangeKeepsAnswers, eventFormInputSchema, parseStoredForm, serializeEventForm, } from '../lib/eventForms.js';
 import { reviewStatusAfterHostEdit, syncEventTiers, eventHasEnded, EVENT_ENDED_MESSAGE, IN_REVIEW_MESSAGE, REJECTED_MESSAGE, } from '../lib/eventRules.js';
 import { serializeEvent, serializeVenue, serializeBooking, toJson, } from '../lib/serialize.js';
 import { computeBookingFee, effectiveCommissionPercent, summariseEventFees } from '../lib/fees.js';
@@ -815,7 +815,8 @@ organizerRouter.delete('/events/:id/form', async (req, res, next) => {
     }
 });
 /** Every attendee's answers as a spreadsheet, one row per person. */
-export async function formResponsesCsv(eventId, apiBase) {
+/** Every registration as one row per person, with form answers as columns. */
+export async function registrationTable(eventId, apiBase, linkSeconds) {
     const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId }, include: { form: true } });
     const bookings = await prisma.booking.findMany({
         where: { eventId, status: { in: VISIBLE_BOOKING_STATUSES } },
@@ -825,22 +826,45 @@ export async function formResponsesCsv(eventId, apiBase) {
     const form = event.form
         ? parseStoredForm(event.form)
         : { name: 'Attendees', description: '', perTicket: false, fields: [] };
-    const csv = answersToCsv(form, bookings.map((b) => ({
+    const table = answersToTable(form, bookings.map((b) => ({
         orderNo: b.orderNo,
         createdAt: b.createdAt,
         status: b.status,
         qty: b.qty,
         tierName: b.tier.name,
         buyerName: b.user.name,
-        buyerEmail: b.user.email,
+        buyerEmail: b.contactEmail ?? b.user.email,
         buyerPhone: b.contactPhone ?? b.user.phone,
         formAnswers: b.formAnswers,
-    })), isRegistrationEvent(event.category), 
-    // Image links in the spreadsheet work for 7 days, the most R2 allows.
-    await formFileUrls(bookings.map((b) => b.formAnswers), apiBase, 7 * 24 * 60 * 60));
+    })), isRegistrationEvent(event.category), await formFileUrls(bookings.map((b) => b.formAnswers), apiBase, linkSeconds));
     const slug = event.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'event';
-    return { csv, filename: `${slug}-registrations.csv` };
+    return { event: { id: event.id, title: event.title, category: event.category }, ...table, slug };
 }
+/** Every attendee's answers as a spreadsheet, one row per person. */
+export async function formResponsesCsv(eventId, apiBase) {
+    // Image links in the spreadsheet work for 7 days, the most R2 allows.
+    const t = await registrationTable(eventId, apiBase, 7 * 24 * 60 * 60);
+    const csv = [t.columns.map((c) => c.label), ...t.rows].map((r) => r.map(csvCellOut).join(',')).join('\r\n') + '\r\n';
+    return { csv, filename: `${t.slug}-registrations.csv` };
+}
+function csvCellOut(v) {
+    const safe = /^[=@\t\r]/.test(v) || /^[+-](?![\d\s]+$)/.test(v) ? `'${v}` : v;
+    return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+// GET /organizer/events/:id/registrations: the same table as the CSV, for viewing on the website.
+organizerRouter.get('/events/:id/registrations', async (req, res, next) => {
+    try {
+        const org = await loadApprovedOrganizer(req.auth.sub);
+        const event = await assertEventOwned(org.id, String(req.params.id));
+        // Photo links work for an hour; reloading the page gives fresh ones.
+        const { slug: _slug, ...table } = await registrationTable(event.id, apiBaseFor(req), 60 * 60);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(table);
+    }
+    catch (err) {
+        next(err);
+    }
+});
 organizerRouter.get('/events/:id/form-responses.csv', async (req, res, next) => {
     try {
         const org = await loadApprovedOrganizer(req.auth.sub);

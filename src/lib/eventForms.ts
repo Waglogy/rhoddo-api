@@ -246,7 +246,10 @@ export function assertFormChangeKeepsAnswers(
 }
 
 /** One row per person, for the host's spreadsheet download. */
-export function answersToCsv(
+export type TableColumn = { label: string; type: FieldType | 'meta' | 'datetime' | 'status' };
+
+/** One row per person, as columns + rows, for the host and admin registrations table and the CSV. */
+export function answersToTable(
   form: EventFormDefinition,
   bookings: Array<{
     orderNo: string;
@@ -263,7 +266,7 @@ export function answersToCsv(
   registration = false,
   /** Links for uploaded images, by key. */
   fileUrls: Record<string, string> = {},
-): string {
+): { columns: TableColumn[]; rows: string[][] } {
   // Questions from the current form first, then any only older bookings have.
   const columns: Array<{ id: string; label: string; type: FieldType }> = form.fields.map((f) => ({ id: f.id, label: f.label, type: f.type }));
   const known = new Set(columns.map((c) => c.id));
@@ -277,10 +280,15 @@ export function answersToCsv(
     }
   }
 
-  const header = registration
-    ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone', ...columns.map((c) => c.label)]
-    : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone', ...columns.map((c) => c.label)];
-  const rows: string[][] = [header];
+  const base = registration
+    ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone']
+    : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone'];
+  const baseTypes: TableColumn['type'][] = ['meta', 'datetime', 'status', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta'];
+  const header: TableColumn[] = [
+    ...base.map((label, i) => ({ label, type: baseTypes[i] })),
+    ...columns.map((c) => ({ label: c.label, type: c.type })),
+  ];
+  const rows: string[][] = [];
   for (const b of bookings) {
     const stored = b.formAnswers ? (JSON.parse(b.formAnswers) as BookingFormAnswers) : null;
     const sets = stored?.answers.length ? stored.answers : [{}];
@@ -303,7 +311,13 @@ export function answersToCsv(
       ]);
     });
   }
-  return rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+  return { columns: header, rows };
+}
+
+/** The same table as a spreadsheet file. */
+export function answersToCsv(...args: Parameters<typeof answersToTable>): string {
+  const { columns, rows } = answersToTable(...args);
+  return [columns.map((c) => c.label), ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 
 function formatAnswer(v: AnswerValue | undefined): string {

@@ -223,8 +223,8 @@ export function assertFormChangeKeepsAnswers(before, after) {
     if (added)
         throw conflict(`People have already signed up, so the new question "${added.label}" must be optional`);
 }
-/** One row per person, for the host's spreadsheet download. */
-export function answersToCsv(form, bookings, 
+/** One row per person, as columns + rows, for the host and admin registrations table and the CSV. */
+export function answersToTable(form, bookings, 
 /** Sports events: registration wording in the header. */
 registration = false, 
 /** Links for uploaded images, by key. */
@@ -241,10 +241,15 @@ fileUrls = {}) {
             }
         }
     }
-    const header = registration
-        ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone', ...columns.map((c) => c.label)]
-        : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone', ...columns.map((c) => c.label)];
-    const rows = [header];
+    const base = registration
+        ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone']
+        : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone'];
+    const baseTypes = ['meta', 'datetime', 'status', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta'];
+    const header = [
+        ...base.map((label, i) => ({ label, type: baseTypes[i] })),
+        ...columns.map((c) => ({ label: c.label, type: c.type })),
+    ];
+    const rows = [];
     for (const b of bookings) {
         const stored = b.formAnswers ? JSON.parse(b.formAnswers) : null;
         const sets = stored?.answers.length ? stored.answers : [{}];
@@ -265,7 +270,12 @@ fileUrls = {}) {
             ]);
         });
     }
-    return rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+    return { columns: header, rows };
+}
+/** The same table as a spreadsheet file. */
+export function answersToCsv(...args) {
+    const { columns, rows } = answersToTable(...args);
+    return [columns.map((c) => c.label), ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 function formatAnswer(v) {
     if (v === undefined)

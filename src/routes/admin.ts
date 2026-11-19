@@ -12,7 +12,7 @@ import { badRequest, notFound, conflict } from '../lib/errors.js';
 import { eventHasEnded, syncEventTiers } from '../lib/eventRules.js';
 import { MAX_COMMISSION_PERCENT, normaliseCommissionPercent } from '../lib/fees.js';
 import { getHostFeeBalance, serializeFeePayment } from '../lib/hostFees.js';
-import { formResponsesCsv } from './organizer.js';
+import { formResponsesCsv, registrationTable } from './organizer.js';
 import {
   serializeEvent,
   serializeVenue,
@@ -23,9 +23,11 @@ import { sendEveNotifications, sendMorningNotifications } from '../lib/festivalC
 import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/eventSlug.js';
 import { isAllowedImageType, savePublicImage } from '../lib/storage.js';
 import { apiBaseFor } from '../lib/formFiles.js';
+import { adminPaymentsRouter } from './adminPayments.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
+adminRouter.use('/payments', adminPaymentsRouter);
 
 // ---------- Upload ----------
 
@@ -248,6 +250,19 @@ adminRouter.get('/events/:id', async (req, res, next) => {
     });
     if (!event) throw notFound('Event not found');
     res.json({ event: { ...serializeEvent(event), commissionPercent: event.commissionPercent } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /admin/events/:id/registrations: every registration as a table, like the host sees it.
+adminRouter.get('/events/:id/registrations', async (req, res, next) => {
+  try {
+    const exists = await prisma.event.findUnique({ where: { id: String(req.params.id) }, select: { id: true } });
+    if (!exists) throw notFound('Event not found');
+    const { slug: _slug, ...table } = await registrationTable(exists.id, apiBaseFor(req), 60 * 60);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(table);
   } catch (err) {
     next(err);
   }
