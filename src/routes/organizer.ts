@@ -498,7 +498,7 @@ const eventSchema = z.object({
   venueId: z.string(),
   hostName: z.string().min(1),
   image: z.string().url(),
-  gallery: z.array(z.string().url()).default([]),
+  gallery: z.array(z.string().url()).max(4, 'Add up to 4 extra photos').default([]),
   colorHint: z.string().default('#C8402B'),
   priceFromINR: z.number().int().min(0),
   about: z.string().min(1),
