@@ -16,6 +16,7 @@ import {
 import { abandonCheckout, hostKeys, keysForBooking, settlePayment, type SettleResult } from '../lib/payments.js';
 import { createOrder, isValidCheckoutSignature } from '../lib/razorpay.js';
 import { eventWords } from '../lib/eventWords.js';
+import { MAX_PER_BOOKING, MAX_PER_BOOKING_MESSAGE } from '../lib/bookingFlow.js';
 
 export const paymentsRouter = Router();
 paymentsRouter.use(requireUser);
@@ -23,9 +24,9 @@ paymentsRouter.use(requireUser);
 const createOrderSchema = z.object({
   eventId: z.string(),
   tierId: z.string(),
-  qty: z.number().int().min(1).max(10),
+  qty: z.number().int().min(1).max(MAX_PER_BOOKING, MAX_PER_BOOKING_MESSAGE),
   promoCode: z.string().trim().optional(),
-  formAnswers: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  formAnswers: z.array(z.record(z.string(), z.unknown())).max(MAX_PER_BOOKING).optional(),
   email: z.string().trim().pipe(z.union([z.literal(''), z.email('Enter a valid email').max(200)])).optional(),
   phone: z.string().trim().max(20).optional(),
 });

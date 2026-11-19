@@ -12,6 +12,9 @@ import { sendPushToUser } from './push.js';
 import { sendBookingConfirmationEmail } from './bookingEmail.js';
 import { parseIndianPhone } from './phoneOtp.js';
 import { eventWords } from './eventWords.js';
+/** Most people one registration or booking can cover. Keep in step with the website and app. */
+export const MAX_PER_BOOKING = 5;
+export const MAX_PER_BOOKING_MESSAGE = `You can add up to ${MAX_PER_BOOKING} people at a time. Make another registration for more.`;
 /** How long seats stay reserved while a buyer pays. */
 export const HOLD_MINUTES = 15;
 /** Stops one person reserving a whole event by repeatedly starting checkout. */

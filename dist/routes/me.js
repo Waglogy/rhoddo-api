@@ -4,7 +4,9 @@ import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import multer from 'multer';
 import { isAllowedImageType, savePrivateFormImage } from '../lib/storage.js';
-import { badRequest } from '../lib/errors.js';
+import { badRequest, conflict } from '../lib/errors.js';
+import { parseEmail, sendEmailOtp, verifyEmailOtp } from '../lib/emailOtp.js';
+import { OTP_TTL_SECONDS } from '../lib/otp.js';
 import { isValidExpoPushToken, sendPushToUser } from '../lib/push.js';
 import { parsePrefs, sanitize } from '../lib/notifPrefs.js';
 export const meRouter = Router();
@@ -36,6 +38,52 @@ mePublicRouter.post('/request-deletion', async (req, res, next) => {
 });
 // All /me routes require a valid end-user token (not organizer / admin).
 meRouter.use(requireUser);
+// ---------- Verifying an email on this account ----------
+// The app asks people who signed in with a phone number (or haven't verified an email)
+// to verify one before registering, so their passes and confirmation reach a real inbox.
+// Unlike website sign-in, this keeps the person on their current account.
+/** Refuses an email that another account has already verified (that person owns it). */
+async function assertEmailFreeFor(userId, email) {
+    const other = await prisma.user.findUnique({ where: { email }, select: { id: true, emailVerified: true } });
+    if (other && other.id !== userId && other.emailVerified) {
+        throw conflict('This email is already used by another Rhoddo account. Use a different email.');
+    }
+}
+meRouter.post('/email/request', async (req, res, next) => {
+    try {
+        const email = parseEmail(req.body?.email);
+        await assertEmailFreeFor(req.auth.sub, email);
+        await sendEmailOtp(email);
+        res.json({ ok: true, email, expiresInSeconds: OTP_TTL_SECONDS });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+meRouter.post('/email/verify', async (req, res, next) => {
+    try {
+        const userId = req.auth.sub;
+        const email = parseEmail(req.body?.email);
+        const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+        if (!/^\d{6}$/.test(code))
+            throw badRequest('Enter the 6-digit code');
+        await assertEmailFreeFor(userId, email);
+        await verifyEmailOtp(email, code);
+        const user = await prisma.$transaction(async (tx) => {
+            // An email someone else only typed in (never verified) moves to the person who proved it.
+            await tx.user.updateMany({ where: { email, id: { not: userId } }, data: { email: null } });
+            return tx.user.update({
+                where: { id: userId },
+                data: { email, emailVerified: true },
+                select: { id: true, email: true, emailVerified: true, name: true, phone: true },
+            });
+        });
+        res.json({ user });
+    }
+    catch (err) {
+        next(err);
+    }
+});
 // ---------- Registration-form images ----------
 // POST /me/form-uploads (multipart, field "file"): saves a photo for an Image question in a
 // registration form, privately. Returns { key }, which goes into the form answers.
@@ -156,6 +204,9 @@ meRouter.patch('/', async (req, res, next) => {
                     throw badRequest('This email is already in use');
                 }
                 data.email = trimmed;
+                // A typed-in new address isn't verified until a code proves it (POST /me/email/verify).
+                if (existing?.id !== req.auth.sub)
+                    data.emailVerified = false;
             }
         }
         if (body.avatarUrl !== undefined) {

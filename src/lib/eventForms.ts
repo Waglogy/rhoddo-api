@@ -33,8 +33,11 @@ const fieldSchema = z
     required: z.boolean().default(false),
     help: z.string().trim().max(200).optional(),
     options: z.array(z.string().trim().min(1).max(80)).max(MAX_OPTIONS).optional(),
+    /** Offer "Same as Person 1" for this question in group registrations (not for photos). */
+    copyable: z.boolean().optional(),
   })
   .transform((f, ctx) => {
+    f = { ...f, copyable: f.copyable && f.type !== 'image' ? true : undefined };
     if (CHOICE_TYPES.has(f.type)) {
       const options = [...new Set(f.options ?? [])];
       if (options.length < 2) {
