@@ -889,7 +889,7 @@ export async function registrationTable(eventId: string, apiBase: string, linkSe
     await formFileUrls(bookings.map((b) => b.formAnswers), apiBase, linkSeconds),
   );
   const slug = event.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'event';
-  return { event: { id: event.id, title: event.title, category: event.category }, ...table, slug };
+  return { event: { id: event.id, title: event.title, category: event.category, date: event.date.toISOString() }, ...table, slug };
 }
 
 /** Every attendee's answers as a spreadsheet, one row per person. */
