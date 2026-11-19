@@ -39,6 +39,7 @@ import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/even
 import { isRegistrationEvent } from '../lib/eventWords.js';
 import { isAllowedImageType, savePublicImage } from '../lib/storage.js';
 import { apiBaseFor, formFileUrls } from '../lib/formFiles.js';
+import { paymentsRouter } from './adminPayments.js';
 
 export const organizerRouter = Router();
 organizerRouter.use(requireOrganizer);
@@ -146,6 +147,15 @@ organizerRouter.delete('/payments/razorpay', async (req, res, next) => {
     next(err);
   }
 });
+
+// GET /organizer/payments (+ /export.csv, /:id/razorpay): this host's payments only.
+organizerRouter.use(
+  '/payments',
+  paymentsRouter(async (req) => {
+    const org = await loadApprovedOrganizer(req.auth!.sub);
+    return { where: { event: { venue: { organizerId: org.id } } }, organizerId: org.id };
+  }),
+);
 
 // POST /organizer/accept-terms: the host accepted the current Host Terms. Not gated,
 // because a host who hasn't accepted yet needs it to get in.

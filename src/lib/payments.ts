@@ -15,6 +15,11 @@ import { finaliseBooking, notifyBookingConfirmed, releaseHold, retakeSeats } fro
 
 /** Leaves time for the app to report a payment before the server goes looking for it. */
 const RECOVERY_DELAY_MS = 2 * 60 * 1000;
+/** UPI can finish a payment long after checkout closed. Expired checkouts are re-checked this long. */
+const LATE_PAYMENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** How often expired checkouts are re-checked (pending ones are checked every run). */
+const LATE_PAYMENT_CHECK_EVERY_MS = 15 * 60 * 1000;
+let lastLateCheck = 0;
 
 export function hostKeys(organizer: {
   razorpayKeyId: string | null;
@@ -176,8 +181,46 @@ export async function sweepPendingPayments(): Promise<void> {
         console.error(`[payments] sweep failed for booking ${booking.id}`, err instanceof Error ? err.message : err);
       }
     }
+
+    if (now - lastLateCheck >= LATE_PAYMENT_CHECK_EVERY_MS) {
+      lastLateCheck = now;
+      await recoverLatePayments(now);
+    }
   } finally {
     sweeping = false;
+  }
+}
+
+/**
+ * A buyer can approve a UPI payment after their seat hold ran out and the checkout was
+ * marked expired. The money then reaches the host but no pass would be issued. For a
+ * day after each checkout, look for such payments: settlePayment takes the seats back
+ * if they're still free, or refunds the buyer (or marks it "needs refund") if not.
+ */
+async function recoverLatePayments(now: number): Promise<void> {
+  const expired = await prisma.booking.findMany({
+    where: {
+      status: 'expired',
+      razorpayOrderId: { not: null },
+      total: { gt: 0 },
+      createdAt: { gt: new Date(now - LATE_PAYMENT_WINDOW_MS) },
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 200,
+    select: { id: true, razorpayOrderId: true, total: true },
+  });
+  for (const booking of expired) {
+    try {
+      const paid = await findPaidPayment(await keysForBooking(booking.id), {
+        razorpayOrderId: booking.razorpayOrderId!,
+        total: booking.total,
+      });
+      if (!paid) continue;
+      const result = await settlePayment(booking.id, paid.id);
+      console.log(`[payments] late payment for booking ${booking.id}: ${result.outcome}`);
+    } catch (err) {
+      console.error(`[payments] late-payment check failed for booking ${booking.id}`, err instanceof Error ? err.message : err);
+    }
   }
 }
 

@@ -1,22 +1,25 @@
-// Admin "Payments": every booking that involved money (or an attempt at it), with filters,
-// totals, a CSV download, and a live look-up of the method used from Razorpay.
+// "Payments" for admins (every host) and hosts (only their own events): every booking that
+// involved money, with filters, totals, a per-event breakdown, a CSV download, and a live
+// look-up of the method used from Razorpay.
 // There's no separate payments table: the money lives on Booking (see prisma/schema.prisma).
-// Mounted under adminRouter, so only admins reach it.
+// Admins: mounted under adminRouter. Hosts: under organizerRouter, scoped to their venues.
 
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
 import { badRequest, notFound } from '../lib/errors.js';
 import { hostKeys } from '../lib/payments.js';
 import { fetchPayment } from '../lib/razorpay.js';
+import { getHostFeeBalance } from '../lib/hostFees.js';
 
-export const adminPaymentsRouter = Router();
+/** Which bookings a caller may see: everything (admin) or one host's events. */
+type Scope = { where: Prisma.BookingWhereInput; organizerId: string | null };
 
 const STATUSES = ['confirmed', 'pending', 'expired', 'cancelled', 'refunded', 'needs_refund'] as const;
 const PAGE_SIZE = 50;
 
 /** Filters shared by the list, the totals and the CSV. */
-function whereFrom(query: Record<string, unknown>): Prisma.BookingWhereInput {
+function whereFrom(query: Record<string, unknown>, scope: Scope): Prisma.BookingWhereInput {
   const str = (k: string) => (typeof query[k] === 'string' ? (query[k] as string).trim() : '');
   const where: Prisma.BookingWhereInput = {};
   const and: Prisma.BookingWhereInput[] = [];
@@ -29,7 +32,8 @@ function whereFrom(query: Record<string, unknown>): Prisma.BookingWhereInput {
   // Free registrations aren't payments unless asked for.
   if (str('free') !== '1') where.total = { gt: 0 };
   if (str('eventId')) where.eventId = str('eventId');
-  if (str('hostId')) where.event = { venue: { organizerId: str('hostId') } };
+  // Hosts only ever see their own events, whatever the query says.
+  if (str('hostId') && !scope.organizerId) where.event = { venue: { organizerId: str('hostId') } };
 
   const from = str('from');
   const to = str('to');
@@ -55,7 +59,8 @@ function whereFrom(query: Record<string, unknown>): Prisma.BookingWhereInput {
       ],
     });
   }
-  if (and.length) where.AND = and;
+  and.push(scope.where);
+  where.AND = and;
   return where;
 }
 
@@ -102,55 +107,96 @@ function serialize(b: Row) {
   };
 }
 
-// GET /admin/payments?status=&eventId=&hostId=&from=YYYY-MM-DD&to=&q=&free=1&page=1
-adminPaymentsRouter.get('/', async (req, res, next) => {
-  try {
-    const where = whereFrom(req.query);
-    const page = Math.max(1, Number(req.query.page) || 1);
+export function paymentsRouter(scopeFor: (req: Request) => Promise<Scope>) {
+  const router = Router();
 
-    const [rows, count, byStatus, events, hosts] = await Promise.all([
-      prisma.booking.findMany({ where, include, orderBy: { createdAt: 'desc' }, skip: (page - 1) * PAGE_SIZE, take: PAGE_SIZE }),
-      prisma.booking.count({ where }),
-      prisma.booking.groupBy({
-        by: ['status'],
-        where,
-        _count: { _all: true },
-        _sum: { total: true, platformFeeINR: true, payoutINR: true, discount: true },
-      }),
-      prisma.event.findMany({ select: { id: true, title: true }, orderBy: { date: 'desc' }, take: 200 }),
-      prisma.organizer.findMany({ select: { id: true, businessName: true }, orderBy: { businessName: 'asc' } }),
-    ]);
+  // GET /payments?status=&eventId=&hostId=&from=YYYY-MM-DD&to=&q=&free=1&page=1
+  router.get('/', async (req, res, next) => {
+    try {
+      const scope = await scopeFor(req);
+      const where = whereFrom(req.query, scope);
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const confirmedInScope: Prisma.BookingWhereInput = { AND: [scope.where, { status: 'confirmed', total: { gt: 0 } }] };
 
-    const sum = (status: string, k: 'total' | 'platformFeeINR' | 'payoutINR' | 'discount') =>
-      byStatus.find((s) => s.status === status)?._sum[k] ?? 0;
-    const cnt = (status: string) => byStatus.find((s) => s.status === status)?._count._all ?? 0;
+      const [rows, count, byStatus, events, hosts, perEvent, balance] = await Promise.all([
+        prisma.booking.findMany({ where, include, orderBy: { createdAt: 'desc' }, skip: (page - 1) * PAGE_SIZE, take: PAGE_SIZE }),
+        prisma.booking.count({ where }),
+        prisma.booking.groupBy({
+          by: ['status'],
+          where,
+          _count: { _all: true },
+          _sum: { total: true, platformFeeINR: true, payoutINR: true, discount: true },
+        }),
+        prisma.event.findMany({
+          where: scope.organizerId ? { venue: { organizerId: scope.organizerId } } : {},
+          select: { id: true, title: true, date: true },
+          orderBy: { date: 'desc' },
+          take: 200,
+        }),
+        scope.organizerId
+          ? Promise.resolve([])
+          : prisma.organizer.findMany({ select: { id: true, businessName: true }, orderBy: { businessName: 'asc' } }),
+        // Every event's paid totals (not affected by the filters), for the breakdown table.
+        prisma.booking.groupBy({
+          by: ['eventId'],
+          where: confirmedInScope,
+          _count: { _all: true },
+          _sum: { qty: true, total: true, platformFeeINR: true, payoutINR: true },
+        }),
+        scope.organizerId ? getHostFeeBalance(scope.organizerId) : Promise.resolve(null),
+      ]);
 
-    res.json({
-      payments: rows.map(serialize),
-      page,
-      pageSize: PAGE_SIZE,
-      count,
-      summary: {
-        paidCount: cnt('confirmed'),
-        collectedINR: sum('confirmed', 'total'),
-        rhoddoFeesINR: sum('confirmed', 'platformFeeINR'),
-        hostPayoutINR: sum('confirmed', 'payoutINR'),
-        discountsINR: sum('confirmed', 'discount'),
-        needsRefundCount: cnt('needs_refund'),
-        needsRefundINR: sum('needs_refund', 'total'),
-        refundedINR: sum('refunded', 'total'),
-        unfinishedCount: cnt('pending') + cnt('expired'),
-        byStatus: Object.fromEntries(byStatus.map((s) => [s.status, s._count._all])),
-      },
-      filters: {
-        events,
-        hosts: hosts.map((h) => ({ id: h.id, name: h.businessName })),
-      },
-    });
-  } catch (err) {
-    next(err);
-  }
-});
+      const sum = (status: string, k: 'total' | 'platformFeeINR' | 'payoutINR' | 'discount') =>
+        byStatus.find((x) => x.status === status)?._sum[k] ?? 0;
+      const cnt = (status: string) => byStatus.find((x) => x.status === status)?._count._all ?? 0;
+      const titles = new Map(events.map((e) => [e.id, e]));
+      const missing = perEvent.filter((e) => !titles.has(e.eventId)).map((e) => e.eventId);
+      if (missing.length) {
+        for (const e of await prisma.event.findMany({ where: { id: { in: missing } }, select: { id: true, title: true, date: true } })) {
+          titles.set(e.id, e);
+        }
+      }
+
+      res.json({
+        payments: rows.map(serialize),
+        page,
+        pageSize: PAGE_SIZE,
+        count,
+        summary: {
+          paidCount: cnt('confirmed'),
+          collectedINR: sum('confirmed', 'total'),
+          rhoddoFeesINR: sum('confirmed', 'platformFeeINR'),
+          hostPayoutINR: sum('confirmed', 'payoutINR'),
+          discountsINR: sum('confirmed', 'discount'),
+          needsRefundCount: cnt('needs_refund'),
+          needsRefundINR: sum('needs_refund', 'total'),
+          refundedINR: sum('refunded', 'total'),
+          unfinishedCount: cnt('pending') + cnt('expired'),
+          byStatus: Object.fromEntries(byStatus.map((x) => [x.status, x._count._all])),
+        },
+        // What this host owes Rhoddo across all events (hosts only).
+        feeBalance: balance && { feesToDateINR: balance.feesToDateINR, paidINR: balance.paidINR, dueINR: balance.dueINR },
+        byEvent: perEvent
+          .map((e) => ({
+            eventId: e.eventId,
+            title: titles.get(e.eventId)?.title ?? 'Event',
+            date: titles.get(e.eventId)?.date.toISOString() ?? null,
+            payments: e._count._all,
+            people: e._sum.qty ?? 0,
+            collectedINR: e._sum.total ?? 0,
+            rhoddoFeesINR: e._sum.platformFeeINR ?? 0,
+            hostPayoutINR: e._sum.payoutINR ?? 0,
+          }))
+          .sort((a, b) => b.collectedINR - a.collectedINR),
+        filters: {
+          events: events.map((e) => ({ id: e.id, title: e.title })),
+          hosts: hosts.map((h) => ({ id: h.id, name: h.businessName })),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
 
 const csvCell = (v: unknown) => {
   const s = v === null || v === undefined ? '' : String(v);
@@ -160,10 +206,11 @@ const csvCell = (v: unknown) => {
   return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
 
-// GET /admin/payments/export.csv  (same filters, every row)
-adminPaymentsRouter.get('/export.csv', async (req, res, next) => {
+  // GET /payments/export.csv  (same filters, every row)
+  router.get('/export.csv', async (req, res, next) => {
   try {
-    const rows = await prisma.booking.findMany({ where: whereFrom(req.query), include, orderBy: { createdAt: 'desc' }, take: 20000 });
+    const scope = await scopeFor(req);
+    const rows = await prisma.booking.findMany({ where: whereFrom(req.query, scope), include, orderBy: { createdAt: 'desc' }, take: 20000 });
     const header = [
       'Date (IST)', 'Order', 'Status', 'Event', 'Host', 'Pass', 'Qty', 'Subtotal', 'Discount', 'Promo code',
       'Paid', 'Rhoddo fee', 'Commission %', 'Host payout', 'Buyer', 'Email', 'Phone', 'Razorpay payment ID', 'Razorpay order ID',
@@ -207,12 +254,13 @@ type RazorpayPaymentDetails = {
   created_at?: number;
 };
 
-// GET /admin/payments/:id/razorpay — the payment as Razorpay sees it (method, UPI ID, card, bank ref).
-// Asked live with the host's keys; nothing is stored.
-adminPaymentsRouter.get('/:id/razorpay', async (req, res, next) => {
+  // GET /payments/:id/razorpay — the payment as Razorpay sees it (method, UPI ID, card, bank ref).
+  // Asked live with the host's keys; nothing is stored.
+  router.get('/:id/razorpay', async (req, res, next) => {
   try {
-    const booking = await prisma.booking.findUnique({
-      where: { id: req.params.id },
+    const scope = await scopeFor(req);
+    const booking = await prisma.booking.findFirst({
+      where: { AND: [{ id: req.params.id }, scope.where] },
       include: { event: { include: { venue: { include: { organizer: true } } } } },
     });
     if (!booking) throw notFound('Payment not found');
@@ -246,3 +294,9 @@ adminPaymentsRouter.get('/:id/razorpay', async (req, res, next) => {
     next(err);
   }
 });
+
+  return router;
+}
+
+/** Admins: every host's payments. */
+export const adminPaymentsRouter = paymentsRouter(async () => ({ where: {}, organizerId: null }));
