@@ -5,6 +5,7 @@ import { requireUser } from '../middleware/auth.js';
 import { badRequest, notFound, conflict } from '../lib/errors.js';
 import { serializeBooking } from '../lib/serialize.js';
 import { assertUserAcceptedTerms } from '../lib/legal.js';
+import { eventWords } from '../lib/eventWords.js';
 import { VISIBLE_BOOKING_STATUSES, finaliseBooking, holdSeats, notifyBookingConfirmed, prepareSale, rememberCheckoutEmail, } from '../lib/bookingFlow.js';
 export const bookingsRouter = Router();
 const createSchema = z.object({
@@ -26,9 +27,9 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
         const { qty } = parsed.data;
         const userId = req.auth.sub;
         await assertUserAcceptedTerms(userId);
-        const sale = await prepareSale(parsed.data);
+        const sale = await prepareSale(parsed.data, userId);
         if (sale.total > 0)
-            throw conflict('These tickets need to be paid for');
+            throw conflict(eventWords(sale.event.category).registration ? 'This registration needs to be paid for' : 'These tickets need to be paid for');
         const booking = await prisma.$transaction(async (tx) => {
             const held = await holdSeats(tx, sale, { userId, qty, holdExpiresAt: null });
             return finaliseBooking(tx, held.id, null);

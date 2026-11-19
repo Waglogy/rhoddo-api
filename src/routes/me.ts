@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { recordTermsAcceptance, userHasAcceptedTerms } from '../lib/legal.js';
 import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
+import multer from 'multer';
+import { isAllowedImageType, savePrivateFormImage } from '../lib/storage.js';
 import { badRequest } from '../lib/errors.js';
 import { isValidExpoPushToken, sendPushToUser } from '../lib/push.js';
 import { parsePrefs, sanitize, DEFAULT_PREFS } from '../lib/notifPrefs.js';
@@ -41,6 +43,45 @@ mePublicRouter.post('/request-deletion', async (req, res, next) => {
 
 // All /me routes require a valid end-user token (not organizer / admin).
 meRouter.use(requireUser);
+
+// ---------- Registration-form images ----------
+// POST /me/form-uploads (multipart, field "file"): saves a photo for an Image question in a
+// registration form, privately. Returns { key }, which goes into the form answers.
+// Only the event's host and admins can open it later, through links that expire.
+
+const formUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!isAllowedImageType(file.mimetype)) return cb(new Error('Upload a JPG, PNG, WebP or HEIC image'));
+    cb(null, true);
+  },
+});
+
+/** Uploads per person per hour, so nobody can fill the bucket. Resets when the API restarts. */
+const FORM_UPLOADS_PER_HOUR = 40;
+const recentFormUploads = new Map<string, number[]>();
+
+meRouter.post('/form-uploads', (req, res, next) => {
+  const userId = req.auth!.sub;
+  const hourAgo = Date.now() - 60 * 60 * 1000;
+  const recent = (recentFormUploads.get(userId) ?? []).filter((t) => t > hourAgo);
+  if (recent.length >= FORM_UPLOADS_PER_HOUR) {
+    res.status(429).json({ error: 'Too many uploads. Try again in a while.' });
+    return;
+  }
+  formUpload.single('file')(req, res, async (err?: unknown) => {
+    try {
+      if (err) throw err;
+      if (!req.file) throw badRequest('No image received');
+      const key = await savePrivateFormImage(userId, req.file);
+      recentFormUploads.set(userId, [...recent, Date.now()]);
+      res.status(201).json({ key });
+    } catch (e) {
+      next(e);
+    }
+  });
+});
 
 // ---------- Profile ----------
 //

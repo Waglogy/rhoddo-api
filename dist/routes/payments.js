@@ -8,6 +8,7 @@ import { assertUserAcceptedTerms } from '../lib/legal.js';
 import { HOLD_MINUTES, MAX_ACTIVE_HOLDS_PER_USER, holdSeats, prepareSale, releaseHold, rememberCheckoutEmail, } from '../lib/bookingFlow.js';
 import { abandonCheckout, hostKeys, keysForBooking, settlePayment } from '../lib/payments.js';
 import { createOrder, isValidCheckoutSignature } from '../lib/razorpay.js';
+import { eventWords } from '../lib/eventWords.js';
 export const paymentsRouter = Router();
 paymentsRouter.use(requireUser);
 const createOrderSchema = z.object({
@@ -27,9 +28,9 @@ paymentsRouter.post('/create-order', async (req, res, next) => {
             throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
         const userId = req.auth.sub;
         await assertUserAcceptedTerms(userId);
-        const sale = await prepareSale(parsed.data);
+        const sale = await prepareSale(parsed.data, userId);
         if (sale.total <= 0)
-            throw conflict('These tickets are free, so no payment is needed');
+            throw conflict(eventWords(sale.event.category).registration ? 'This registration is free, so no payment is needed' : 'These tickets are free, so no payment is needed');
         const keys = hostKeys(sale.organizer ?? { razorpayKeyId: null, razorpayKeySecretEnc: null });
         const activeHolds = await prisma.booking.count({
             where: { userId, status: 'pending', holdExpiresAt: { gt: new Date() } },

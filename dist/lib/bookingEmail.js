@@ -3,6 +3,7 @@
 import QRCode from 'qrcode';
 import { prisma } from '../db.js';
 import { sendMail } from './mailer.js';
+import { eventWords } from './eventWords.js';
 const SITE_URL = process.env.PUBLIC_WEB_URL || 'https://rhoddo.com';
 const TIME_ZONE = 'Asia/Kolkata';
 const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -14,9 +15,11 @@ function whenText(date, endDate) {
         return `${day(date)}, ${time} to ${day(endDate)}`;
     return `${day(date)}, ${time}`;
 }
-function answerText(v) {
+function answerText(v, type) {
     if (v === undefined || v === '')
         return '—';
+    if (type === 'image')
+        return 'Photo uploaded';
     if (typeof v === 'boolean')
         return v ? 'Yes' : 'No';
     if (Array.isArray(v))
@@ -42,7 +45,12 @@ export async function buildBookingEmail(bookingId) {
     const where = [event.venue.name, event.venue.address, event.district].filter(Boolean).join(', ');
     const eventUrl = `${SITE_URL}/event/${event.id}`;
     const firstName = booking.user.name.trim().split(/\s+/)[0] || 'there';
-    const ticketWord = booking.qty === 1 ? 'ticket' : 'tickets';
+    const w = eventWords(event.category);
+    const ticketWord = booking.qty === 1 ? w.ticket : w.tickets;
+    // Sports events: 'Show your pass at the start.' Others: 'Show the QR pass for each ticket at the entry.'
+    const showPasses = w.registration
+        ? `Show ${booking.qty === 1 ? 'your QR pass' : 'the QR pass for each person'} at the start`
+        : 'Show the QR pass for each ticket at the entry';
     // One QR per ticket, attached inline so it shows even when the email client blocks images from the web.
     const attachments = await Promise.all(booking.tickets.map(async (t, i) => ({
         filename: `rhoddo-pass-${i + 1}.png`,
@@ -57,7 +65,7 @@ export async function buildBookingEmail(bookingId) {
     const lines = [
         `Hi ${firstName},`,
         '',
-        `Your booking for ${event.title} is confirmed.`,
+        `Your ${w.booking} for ${event.title} is confirmed.`,
         '',
         `When: ${when}`,
         `Where: ${where}`,
@@ -66,7 +74,7 @@ export async function buildBookingEmail(bookingId) {
         `Paid: ${inr(booking.total)}${booking.discount > 0 ? ` (promo saved ${inr(booking.discount)})` : ''}`,
         `Hosted by: ${host}`,
         '',
-        'Show the QR pass for each ticket at the entry. They are attached to this email and in the Tickets tab of the Rhoddo app.',
+        `${showPasses}. ${booking.qty === 1 ? 'It is' : 'They are'} attached to this email and in the Passes tab of the Rhoddo app.`,
         '',
     ];
     booking.tickets.forEach((t, i) => {
@@ -74,7 +82,7 @@ export async function buildBookingEmail(bookingId) {
         const answers = answersFor(i);
         if (form && answers) {
             for (const f of form.fields)
-                lines.push(`  ${f.label}: ${answerText(answers[f.id])}`);
+                lines.push(`  ${f.label}: ${answerText(answers[f.id], f.type)}`);
         }
     });
     lines.push('', `Event page: ${eventUrl}`, '', 'See you there,', 'Rhoddo');
@@ -87,7 +95,7 @@ export async function buildBookingEmail(bookingId) {
         const answers = answersFor(i);
         const answerRows = form && answers
             ? `<table role="presentation" style="margin-top:12px;border-collapse:collapse;width:100%">${form.fields
-                .map((f) => row(escapeHtml(f.label), escapeHtml(answerText(answers[f.id])), '40%'))
+                .map((f) => row(escapeHtml(f.label), escapeHtml(answerText(answers[f.id], f.type)), '40%'))
                 .join('')}</table>`
             : '';
         return `
@@ -106,7 +114,7 @@ export async function buildBookingEmail(bookingId) {
     <div style="background:#ffffff;border-radius:16px;padding:24px;margin-top:16px">
       <p style="margin:0;font-size:15px;color:#1a1a1a">Hi ${escapeHtml(firstName)},</p>
       <h1 style="margin:12px 0 4px;font-size:22px;color:#1a1a1a">You're in! ${escapeHtml(event.title)}</h1>
-      <p style="margin:0 0 16px;font-size:14px;color:#6b6b6b">Your booking is confirmed.</p>
+      <p style="margin:0 0 16px;font-size:14px;color:#6b6b6b">Your ${w.booking} is confirmed.</p>
       <table role="presentation" style="border-collapse:collapse">
         ${row('When', escapeHtml(when))}
         ${row('Where', escapeHtml(where))}
@@ -116,7 +124,7 @@ export async function buildBookingEmail(bookingId) {
         ${row('Hosted by', escapeHtml(host))}
       </table>
       <p style="margin:20px 0 0;font-size:14px;color:#1a1a1a">
-        Show the QR pass for each ticket at the entry. They're also in the <b>Tickets</b> tab of the Rhoddo app.
+        ${showPasses}. ${booking.qty === 1 ? "It's" : "They're"} also in the <b>Passes</b> tab of the Rhoddo app.
       </p>
       ${form ? `<p style="margin:16px 0 0;font-size:14px;color:#6b6b6b">Your details for <b>${escapeHtml(form.name)}</b> are under each pass.</p>` : ''}
       ${passes}
@@ -125,7 +133,7 @@ export async function buildBookingEmail(bookingId) {
       </p>
     </div>
     <p style="font-size:12px;color:#8a8a8a;text-align:center;margin-top:16px">
-      You're getting this because you booked on Rhoddo. Questions about the event? Contact ${escapeHtml(host)}.
+      You're getting this because you ${w.booked} on Rhoddo. Questions about the event? Contact ${escapeHtml(host)}.
     </p>
   </div>
 </body></html>`;

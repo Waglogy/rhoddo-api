@@ -1,6 +1,7 @@
 // SQLite stores arrays as JSON strings. Serialize/deserialize helpers.
 import { networkInterfaces } from 'os';
 import { serializeEventForm } from './eventForms.js';
+import { r2PublicBaseUrl } from './storage.js';
 export const toJson = (arr) => JSON.stringify(arr ?? []);
 export const fromJson = (s) => {
     if (!s)
@@ -14,7 +15,7 @@ export const fromJson = (s) => {
     }
 };
 export function publicImageUrl(url) {
-    const base = publicApiBase();
+    const base = r2PublicBaseUrl() ?? publicApiBase();
     if (!url || !base)
         return url;
     try {
@@ -35,7 +36,7 @@ function currentLanAddress() {
     }
     return null;
 }
-function publicApiBase() {
+export function publicApiBase() {
     const configured = process.env.PUBLIC_API_URL?.trim();
     // "auto" (local testing only) follows the computer's current network address, so
     // image links keep working on phones and on this computer after the network changes.

@@ -28,7 +28,7 @@ RUN npx prisma generate
 COPY --from=builder /app/dist ./dist
 
 # Uploads directory
-RUN mkdir -p /app/uploads
+RUN mkdir -p /app/uploads /app/private-uploads
 
 EXPOSE 4001
 

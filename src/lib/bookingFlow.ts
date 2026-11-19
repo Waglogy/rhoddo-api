@@ -8,10 +8,12 @@ import { prisma } from '../db.js';
 import { badRequest, conflict, notFound } from './errors.js';
 import { eventHasEnded } from './eventRules.js';
 import { computeBookingFee, effectiveCommissionPercent } from './fees.js';
-import { parseStoredForm, validateFormAnswers } from './eventForms.js';
+import { formImageKeys, parseStoredForm, validateFormAnswers } from './eventForms.js';
+import { privateFormImageExists } from './storage.js';
 import { sendPushToUser } from './push.js';
 import { sendBookingConfirmationEmail } from './bookingEmail.js';
 import { parseIndianPhone } from './phoneOtp.js';
+import { eventWords } from './eventWords.js';
 
 type Tx = Prisma.TransactionClient;
 
@@ -36,7 +38,7 @@ export type SaleInput = {
 };
 
 /** Everything that decides whether this sale may happen, and what it costs. */
-export async function prepareSale(input: SaleInput) {
+export async function prepareSale(input: SaleInput, userId?: string) {
   const tier = await prisma.ticketTier.findUnique({
     where: { id: input.tierId },
     include: { event: { include: { form: true, venue: { include: { organizer: true } } } } },
@@ -47,14 +49,18 @@ export async function prepareSale(input: SaleInput) {
   if (eventHasEnded(event.date, event.endDate)) throw conflict('This event has already ended');
   const organizer = event.venue.organizer;
   if (organizer && organizer.status !== 'approved') {
-    throw conflict("This event isn't taking bookings right now");
+    throw conflict(`This event isn't taking ${eventWords(event.category).bookings} right now`);
   }
-  if (tier.capacity - tier.sold < input.qty) throw conflict('Not enough tickets left');
+  if (tier.capacity - tier.sold < input.qty) throw conflict(notEnoughLeft(event.category));
   const formAnswers = validateFormAnswers(
     event.form ? parseStoredForm(event.form) : null,
     input.qty,
     input.formAnswers,
+    userId,
   );
+  for (const key of formImageKeys(formAnswers)) {
+    if (!(await privateFormImageExists(key))) throw badRequest('One of your images did not upload. Please add it again.');
+  }
 
   const subtotal = tier.priceINR * input.qty;
   let discount = 0;
@@ -92,6 +98,9 @@ export async function prepareSale(input: SaleInput) {
   };
 }
 
+const notEnoughLeft = (category: string) =>
+  eventWords(category).registration ? 'Not enough places left' : 'Not enough tickets left';
+
 async function takeSeats(tx: Tx, tierId: string, qty: number): Promise<boolean> {
   const taken = await tx.$executeRaw`
     UPDATE "TicketTier" SET sold = sold + ${qty}
@@ -113,7 +122,7 @@ export async function holdSeats(
   sale: Awaited<ReturnType<typeof prepareSale>>,
   args: { userId: string; qty: number; holdExpiresAt: Date | null },
 ) {
-  if (!(await takeSeats(tx, sale.tier.id, args.qty))) throw conflict('Not enough tickets left');
+  if (!(await takeSeats(tx, sale.tier.id, args.qty))) throw conflict(notEnoughLeft(sale.event.category));
   if (sale.promoCodeId && !(await takePromo(tx, sale.promoCodeId))) {
     throw badRequest('Promo fully redeemed');
   }
@@ -241,19 +250,20 @@ export function notifyBookingConfirmed(booking: {
   userId: string;
   qty: number;
   tierId: string;
-  event: { id: string; title: string; date: Date; tiers: Array<{ id: string; name: string }> };
+  event: { id: string; title: string; date: Date; category?: string; tiers: Array<{ id: string; name: string }> };
 }): void {
+  const w = eventWords(booking.event.category);
   const when = new Date(booking.event.date).toLocaleDateString('en-IN', {
     day: 'numeric',
     month: 'short',
   });
-  const tierName = booking.event.tiers.find((t) => t.id === booking.tierId)?.name ?? 'Tickets';
+  const tierName = booking.event.tiers.find((t) => t.id === booking.tierId)?.name ?? (w.registration ? 'Pass' : 'Tickets');
   sendPushToUser({
     userId: booking.userId,
     kind: 'booking_confirmed',
     eventId: booking.event.id,
     title: "You're in!",
-    body: `${booking.qty} × ${tierName} for ${booking.event.title} on ${when}. Show the QR at the gate.`,
+    body: `${booking.qty} × ${tierName} for ${booking.event.title} on ${when}. ${w.registration ? 'Show the QR at the start.' : 'Show the QR at the gate.'}`,
     data: { route: `/ticket/${booking.id}`, bookingId: booking.id },
   }).catch((e) => console.error('[push] booking_confirmed', e));
   void sendBookingConfirmationEmail(booking.id);

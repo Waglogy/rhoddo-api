@@ -6,8 +6,6 @@ import { Router } from 'express';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import multer from 'multer';
-import path from 'path';
-import fs from 'fs';
 import { prisma } from '../db.js';
 import { requireAdmin } from '../middleware/auth.js';
 import { badRequest, notFound, conflict } from '../lib/errors.js';
@@ -23,43 +21,31 @@ import {
 import { sendPushToUser } from '../lib/push.js';
 import { sendEveNotifications, sendMorningNotifications } from '../lib/festivalCron.js';
 import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/eventSlug.js';
+import { isAllowedImageType, savePublicImage } from '../lib/storage.js';
+import { apiBaseFor } from '../lib/formFiles.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
 
 // ---------- Upload ----------
 
-const uploadDir = path.resolve('uploads');
-if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, uploadDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname);
-    const name = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
-    cb(null, name);
-  },
-});
-
+// Kept in memory, then saved to R2 (or the server disk without R2 settings). See lib/storage.ts.
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
   fileFilter: (_req, file, cb) => {
-    if (!file.mimetype.startsWith('image/')) {
-      return cb(new Error('Only image uploads allowed'));
+    if (!isAllowedImageType(file.mimetype)) {
+      return cb(new Error('Upload a JPG, PNG, WebP or HEIC image'));
     }
     cb(null, true);
   },
 });
 
-adminRouter.post('/upload', upload.single('file'), (req, res, next) => {
+adminRouter.post('/upload', upload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) throw badRequest('No file');
-    const host = `${req.protocol}://${req.get('host')}`;
-    res.status(201).json({
-      url: `${host}/uploads/${req.file.filename}`,
-      filename: req.file.filename,
-    });
+    const saved = await savePublicImage(req.file, `${req.protocol}://${req.get('host')}`);
+    res.status(201).json(saved);
   } catch (err) {
     next(err);
   }
@@ -271,7 +257,7 @@ adminRouter.get('/events/:id/form-responses.csv', async (req, res, next) => {
   try {
     const exists = await prisma.event.findUnique({ where: { id: String(req.params.id) }, select: { id: true } });
     if (!exists) throw notFound('Event not found');
-    const { csv, filename } = await formResponsesCsv(exists.id);
+    const { csv, filename } = await formResponsesCsv(exists.id, apiBaseFor(req));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Cache-Control', 'no-store');

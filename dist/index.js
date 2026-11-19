@@ -19,6 +19,7 @@ import { meRouter, mePublicRouter } from './routes/me.js';
 import { savedEventsRouter } from './routes/savedEvents.js';
 import { HttpError } from './lib/errors.js';
 import { startFestivalCron } from './lib/festivalCron.js';
+import { localPrivateFileFor } from './lib/storage.js';
 const app = express();
 // ---------- Middleware ----------
 const PROD_ORIGINS = [
@@ -55,6 +56,18 @@ const uploadsDir = path.resolve('uploads');
 if (!fs.existsSync(uploadsDir))
     fs.mkdirSync(uploadsDir, { recursive: true });
 app.use('/uploads', express.static(uploadsDir));
+// Private registration-form images, when they're on this server's disk instead of R2.
+// Only reachable through a signed link that expires (see lib/storage.ts).
+app.get('/files/private', (req, res) => {
+    const file = localPrivateFileFor(req.query);
+    if (!file) {
+        res.status(404).json({ error: 'This link has expired or is not valid' });
+        return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(file);
+});
 // ---------- Health ----------
 app.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'rhoddo-backend', time: new Date().toISOString() });
@@ -75,6 +88,15 @@ app.use('/me', meRouter); // authenticated user routes
 app.use('/saved-events', savedEventsRouter);
 // ---------- Error handler ----------
 app.use((err, _req, res, _next) => {
+    if (err?.name === 'MulterError') {
+        const msg = err.code === 'LIMIT_FILE_SIZE' ? 'That image is too big. Use one under 8 MB.' : 'Upload failed. Try another image.';
+        res.status(400).json({ error: msg });
+        return;
+    }
+    if (err?.message === 'Upload a JPG, PNG, WebP or HEIC image') {
+        res.status(400).json({ error: err.message });
+        return;
+    }
     if (err instanceof HttpError) {
         res.status(err.status).json({ error: err.message, ...(err.code && { code: err.code }) });
         return;

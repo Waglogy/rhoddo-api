@@ -23,7 +23,7 @@ export async function syncEventTiers(tx, eventId, tiers) {
         };
         if (match) {
             if (input.capacity < match.sold) {
-                throw badRequest(`"${match.name}" has ${match.sold} tickets sold, so its capacity can't be lower`);
+                throw badRequest(`"${match.name}" has ${match.sold} people signed up, so its capacity can't be lower`);
             }
             unmatched.delete(match.id);
             await tx.ticketTier.update({ where: { id: match.id }, data });
@@ -34,7 +34,7 @@ export async function syncEventTiers(tx, eventId, tiers) {
     }
     for (const removed of unmatched.values()) {
         if (removed._count.bookings > 0) {
-            throw conflict(`"${removed.name}" already has bookings, so it can't be removed`);
+            throw conflict(`"${removed.name}" already has people signed up, so it can't be removed`);
         }
         await tx.ticketTier.delete({ where: { id: removed.id } });
     }

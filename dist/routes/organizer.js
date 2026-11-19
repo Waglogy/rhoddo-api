@@ -6,8 +6,6 @@ import { encryptSecret } from '../lib/secretBox.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import multer from 'multer';
-import path from 'path';
-import fs from 'fs';
 import { prisma } from '../db.js';
 import { requireOrganizer } from '../middleware/auth.js';
 import { assertPhoneFreeForHost, parseIndianPhone, sendPhoneOtp, verifyPhoneOtp } from '../lib/phoneOtp.js';
@@ -19,6 +17,9 @@ import { reviewStatusAfterHostEdit, syncEventTiers, eventHasEnded, EVENT_ENDED_M
 import { serializeEvent, serializeVenue, serializeBooking, toJson, } from '../lib/serialize.js';
 import { computeBookingFee, effectiveCommissionPercent, summariseEventFees } from '../lib/fees.js';
 import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/eventSlug.js';
+import { isRegistrationEvent } from '../lib/eventWords.js';
+import { isAllowedImageType, savePublicImage } from '../lib/storage.js';
+import { apiBaseFor, formFileUrls } from '../lib/formFiles.js';
 export const organizerRouter = Router();
 organizerRouter.use(requireOrganizer);
 // ---------- Helper: load + gate the organizer ----------
@@ -140,8 +141,17 @@ organizerRouter.get('/me', async (req, res, next) => {
         const org = await prisma.organizer.findUnique({ where: { id: req.auth.sub } });
         if (!org)
             throw forbidden('Organizer account not found');
+        // Hosts with only sports events see "Registrations"; mixed hosts see both words.
+        const categories = await prisma.event.findMany({
+            where: { venue: { organizerId: org.id } },
+            select: { category: true },
+            distinct: ['category'],
+        });
+        const regCount = categories.filter((c) => isRegistrationEvent(c.category)).length;
+        const wording = regCount === 0 ? 'booking' : regCount === categories.length ? 'registration' : 'mixed';
         res.json({
             organizer: {
+                wording,
                 payments: paymentsSummary(org),
                 id: org.id,
                 email: org.email,
@@ -245,35 +255,23 @@ organizerRouter.post('/phone/verify', async (req, res, next) => {
     }
 });
 // ---------- Image upload (same as admin) ----------
-const uploadDir = path.resolve('uploads');
-if (!fs.existsSync(uploadDir))
-    fs.mkdirSync(uploadDir, { recursive: true });
-const storage = multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, uploadDir),
-    filename: (_req, file, cb) => {
-        const ext = path.extname(file.originalname);
-        cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
-    },
-});
+// Kept in memory, then saved to R2 (or the server disk without R2 settings). See lib/storage.ts.
 const upload = multer({
-    storage,
-    limits: { fileSize: 8 * 1024 * 1024 },
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
     fileFilter: (_req, file, cb) => {
-        if (!file.mimetype.startsWith('image/')) {
-            return cb(new Error('Only image uploads allowed'));
+        if (!isAllowedImageType(file.mimetype)) {
+            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image'));
         }
         cb(null, true);
     },
 });
-organizerRouter.post('/upload', upload.single('file'), (req, res, next) => {
+organizerRouter.post('/upload', upload.single('file'), async (req, res, next) => {
     try {
         if (!req.file)
             throw badRequest('No file');
-        const host = `${req.protocol}://${req.get('host')}`;
-        res.status(201).json({
-            url: `${host}/uploads/${req.file.filename}`,
-            filename: req.file.filename,
-        });
+        const saved = await savePublicImage(req.file, `${req.protocol}://${req.get('host')}`);
+        res.status(201).json(saved);
     }
     catch (err) {
         next(err);
@@ -435,7 +433,7 @@ organizerRouter.delete('/venues/:id', async (req, res, next) => {
             where: { status: { in: ['confirmed', 'pending', 'needs_refund'] }, event: { venueId: String(req.params.id) } },
         });
         if (sold > 0) {
-            throw conflict("This venue has events with bookings, so it can't be deleted.");
+            throw conflict("This venue has events people have signed up for, so it can't be deleted.");
         }
         await prisma.venue.delete({ where: { id: String(req.params.id) } });
         res.json({ ok: true });
@@ -666,7 +664,7 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
         const category = d.category ?? current.category;
         await assertCategoryAllowed(category, current.category);
         if (category !== current.category && (await confirmedBookingCount(current.id)) > 0) {
-            throw conflict("The category can't change once tickets have been sold");
+            throw conflict("The category can't change once people have signed up");
         }
         // Older events get a link name the first time they're saved.
         const slug = d.slug
@@ -727,7 +725,7 @@ organizerRouter.delete('/events/:id', async (req, res, next) => {
         const org = await loadApprovedOrganizer(req.auth.sub);
         await assertEventOwned(org.id, String(req.params.id));
         if ((await confirmedBookingCount(String(req.params.id))) > 0) {
-            throw conflict('This event has bookings, so it can\'t be deleted. Unpublish it instead.');
+            throw conflict('People have signed up for this event, so it can\'t be deleted. Unpublish it instead.');
         }
         await prisma.event.delete({ where: { id: String(req.params.id) } });
         res.json({ ok: true });
@@ -750,7 +748,9 @@ organizerRouter.get('/bookings', async (req, res, next) => {
             },
             orderBy: { createdAt: 'desc' },
         });
-        res.json({ bookings: bookings.map(serializeBooking) });
+        // Links to form images, valid for an hour (the page is reloaded to get fresh ones).
+        const fileUrls = await formFileUrls(bookings.map((b) => b.formAnswers), apiBaseFor(req));
+        res.json({ bookings: bookings.map(serializeBooking), formFileUrls: fileUrls });
     }
     catch (err) {
         next(err);
@@ -815,7 +815,7 @@ organizerRouter.delete('/events/:id/form', async (req, res, next) => {
     }
 });
 /** Every attendee's answers as a spreadsheet, one row per person. */
-export async function formResponsesCsv(eventId) {
+export async function formResponsesCsv(eventId, apiBase) {
     const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId }, include: { form: true } });
     const bookings = await prisma.booking.findMany({
         where: { eventId, status: { in: VISIBLE_BOOKING_STATUSES } },
@@ -835,7 +835,9 @@ export async function formResponsesCsv(eventId) {
         buyerEmail: b.user.email,
         buyerPhone: b.contactPhone ?? b.user.phone,
         formAnswers: b.formAnswers,
-    })));
+    })), isRegistrationEvent(event.category), 
+    // Image links in the spreadsheet work for 7 days, the most R2 allows.
+    await formFileUrls(bookings.map((b) => b.formAnswers), apiBase, 7 * 24 * 60 * 60));
     const slug = event.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'event';
     return { csv, filename: `${slug}-registrations.csv` };
 }
@@ -843,7 +845,7 @@ organizerRouter.get('/events/:id/form-responses.csv', async (req, res, next) => 
     try {
         const org = await loadApprovedOrganizer(req.auth.sub);
         const event = await assertEventOwned(org.id, String(req.params.id));
-        const { csv, filename } = await formResponsesCsv(event.id);
+        const { csv, filename } = await formResponsesCsv(event.id, apiBaseFor(req));
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         res.setHeader('Cache-Control', 'no-store');

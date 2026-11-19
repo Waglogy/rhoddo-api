@@ -3,6 +3,7 @@
 // once per registration, or once for every person registered (one per ticket).
 import { z } from 'zod';
 import { badRequest, conflict } from './errors.js';
+import { FORM_FILE_KEY_RE } from './storage.js';
 export const FIELD_TYPES = [
     'short_text',
     'long_text',
@@ -13,6 +14,7 @@ export const FIELD_TYPES = [
     'select',
     'multi_select',
     'checkbox',
+    'image',
 ];
 const CHOICE_TYPES = new Set(['select', 'multi_select']);
 const MAX_FIELDS = 30;
@@ -75,7 +77,7 @@ function isEmpty(v) {
         (Array.isArray(v) && v.length === 0));
 }
 /** Checks one answer and returns it cleaned up, or throws a message the buyer can act on. */
-function cleanAnswer(field, raw, who) {
+function cleanAnswer(field, raw, who, userId) {
     const fail = (msg) => {
         throw badRequest(`${who}${field.label}: ${msg}`);
     };
@@ -136,13 +138,30 @@ function cleanAnswer(field, raw, who) {
                 fail('answer yes or no');
             return raw;
         }
+        case 'image': {
+            // The key from POST /me/form-uploads. It must be one this person uploaded.
+            if (typeof raw !== 'string' || !FORM_FILE_KEY_RE.test(raw))
+                return fail('upload the image again');
+            if (userId && !raw.startsWith(`form/${userId}/`))
+                return fail('upload the image again');
+            return raw;
+        }
     }
+}
+/** Every uploaded-image key in a set of stored answers. */
+export function formImageKeys(stored) {
+    if (!stored)
+        return [];
+    const imageIds = stored.fields.filter((f) => f.type === 'image').map((f) => f.id);
+    return stored.answers.flatMap((a) => imageIds.map((id) => a[id]).filter((v) => typeof v === 'string'));
 }
 /**
  * Validates a buyer's answers against an event's form. Returns what to store on the
  * booking, or null when the event has no form.
  */
-export function validateFormAnswers(form, qty, input) {
+export function validateFormAnswers(form, qty, input, 
+/** The person registering; image answers must be their own uploads. */
+userId) {
     if (!form)
         return null;
     const expected = form.perTicket ? qty : 1;
@@ -158,7 +177,7 @@ export function validateFormAnswers(form, qty, input) {
         const who = form.perTicket && expected > 1 ? `Person ${i + 1}, ` : '';
         const cleaned = {};
         for (const field of form.fields) {
-            const v = cleanAnswer(field, entry[field.id], who);
+            const v = cleanAnswer(field, entry[field.id], who, userId);
             if (v !== undefined)
                 cleaned[field.id] = v;
         }
@@ -186,36 +205,42 @@ export function assertFormChangeKeepsAnswers(before, after) {
     for (const old of before.fields) {
         const f = next.get(old.id);
         if (!f)
-            throw conflict(`Tickets are already sold, so "${old.label}" can't be removed`);
+            throw conflict(`People have already signed up, so "${old.label}" can't be removed`);
         if (f.type !== old.type)
-            throw conflict(`Tickets are already sold, so "${old.label}" can't change type`);
+            throw conflict(`People have already signed up, so "${old.label}" can't change type`);
         if (f.required && !old.required) {
-            throw conflict(`Tickets are already sold, so "${f.label}" can't become required`);
+            throw conflict(`People have already signed up, so "${f.label}" can't become required`);
         }
         if (old.options?.some((o) => !f.options?.includes(o))) {
-            throw conflict(`Tickets are already sold, so choices can't be removed from "${f.label}"`);
+            throw conflict(`People have already signed up, so choices can't be removed from "${f.label}"`);
         }
     }
     const oldIds = new Set(before.fields.map((f) => f.id));
     const added = after.fields.find((f) => !oldIds.has(f.id) && f.required);
     if (added)
-        throw conflict(`Tickets are already sold, so the new question "${added.label}" must be optional`);
+        throw conflict(`People have already signed up, so the new question "${added.label}" must be optional`);
 }
 /** One row per person, for the host's spreadsheet download. */
-export function answersToCsv(form, bookings) {
+export function answersToCsv(form, bookings, 
+/** Sports events: registration wording in the header. */
+registration = false, 
+/** Links for uploaded images, by key. */
+fileUrls = {}) {
     // Questions from the current form first, then any only older bookings have.
-    const columns = form.fields.map((f) => ({ id: f.id, label: f.label }));
+    const columns = form.fields.map((f) => ({ id: f.id, label: f.label, type: f.type }));
     const known = new Set(columns.map((c) => c.id));
     for (const b of bookings) {
         const stored = b.formAnswers ? JSON.parse(b.formAnswers) : null;
         for (const f of stored?.fields ?? []) {
             if (!known.has(f.id)) {
                 known.add(f.id);
-                columns.push({ id: f.id, label: f.label });
+                columns.push({ id: f.id, label: f.label, type: f.type });
             }
         }
     }
-    const header = ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone', ...columns.map((c) => c.label)];
+    const header = registration
+        ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone', ...columns.map((c) => c.label)]
+        : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone', ...columns.map((c) => c.label)];
     const rows = [header];
     for (const b of bookings) {
         const stored = b.formAnswers ? JSON.parse(b.formAnswers) : null;
@@ -231,7 +256,9 @@ export function answersToCsv(form, bookings) {
                 b.buyerName,
                 b.buyerEmail ?? '',
                 b.buyerPhone ?? '',
-                ...columns.map((c) => formatAnswer(answers[c.id])),
+                ...columns.map((c) => c.type === 'image' && typeof answers[c.id] === 'string'
+                    ? fileUrls[answers[c.id]] ?? 'Uploaded'
+                    : formatAnswer(answers[c.id])),
             ]);
         });
     }

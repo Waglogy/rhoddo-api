@@ -3,6 +3,7 @@
 import { networkInterfaces } from 'os';
 
 import { serializeEventForm, type BookingFormAnswers } from './eventForms.js';
+import { r2PublicBaseUrl } from './storage.js';
 
 export const toJson = (arr: unknown): string => JSON.stringify(arr ?? []);
 
@@ -20,11 +21,13 @@ export const fromJson = <T = unknown>(s: string | null | undefined): T[] => {
  * Uploaded images are saved with whichever address they were uploaded through,
  * which may not work for the person viewing them (localhost means nothing on a
  * phone). Points them at the API's public address instead. Outside images are untouched.
+ * Once images are on Cloudflare R2, every /uploads/ link points at R2 instead, including
+ * older ones saved with the API's address (their files were copied with the same names).
  */
 export function publicImageUrl(url: string): string;
 export function publicImageUrl(url: string | null | undefined): string | null | undefined;
 export function publicImageUrl(url: string | null | undefined) {
-  const base = publicApiBase();
+  const base = r2PublicBaseUrl() ?? publicApiBase();
   if (!url || !base) return url;
   try {
     const { pathname } = new URL(url);
@@ -44,7 +47,7 @@ function currentLanAddress(): string | null {
   return null;
 }
 
-function publicApiBase(): string {
+export function publicApiBase(): string {
   const configured = process.env.PUBLIC_API_URL?.trim();
   // "auto" (local testing only) follows the computer's current network address, so
   // image links keep working on phones and on this computer after the network changes.
