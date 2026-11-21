@@ -1,5 +1,6 @@
 import { verifyToken } from '../lib/jwt.js';
 import { unauthorized, forbidden } from '../lib/errors.js';
+import { prisma } from '../db.js';
 function readToken(req) {
     const header = req.header('authorization');
     if (header?.startsWith('Bearer '))
@@ -27,20 +28,30 @@ export function requireAuth(req, _res, next) {
         next(unauthorized('Invalid token'));
     }
 }
-export function requireUser(req, _res, next) {
+export async function requireUser(req, _res, next) {
     const token = readToken(req);
     if (!token)
         return next(unauthorized('Missing token'));
+    let payload;
     try {
-        const payload = verifyToken(token);
-        if (payload.type !== 'user')
-            return next(forbidden('User token required'));
-        req.auth = payload;
-        next();
+        payload = verifyToken(token);
     }
     catch {
-        next(unauthorized('Invalid token'));
+        return next(unauthorized('Invalid token'));
     }
+    if (payload.type !== 'user')
+        return next(forbidden('User token required'));
+    try {
+        // A deleted account's old sessions (e.g. on another phone) must stop working.
+        const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { deletedAt: true } });
+        if (!user || user.deletedAt)
+            return next(unauthorized('This account no longer exists. Please sign in again.'));
+    }
+    catch (err) {
+        return next(err);
+    }
+    req.auth = payload;
+    next();
 }
 export function requireAdmin(req, _res, next) {
     const token = readToken(req);

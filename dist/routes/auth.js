@@ -11,6 +11,14 @@ import { OTP_TTL_SECONDS } from '../lib/otp.js';
 import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp, assertPhoneFreeForHost } from '../lib/phoneOtp.js';
 import { assertNotLockedOut, clearLoginFailures, recordLoginFailure } from '../lib/loginThrottle.js';
 import { parseEmail, sendEmailOtp, userForVerifiedEmail, verifyEmailOtp } from '../lib/emailOtp.js';
+// Password logins (buyers, hosts, admins): 5 wrong passwords for the same email lock that
+// email for 15 minutes (lib/loginThrottle.ts). Unknown emails are checked against a dummy hash
+// and counted the same way, so neither the timing nor the lock-out reveals who has an account.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('not-a-real-password', 10);
+async function passwordMatches(password, hash) {
+    const ok = await bcrypt.compare(password, hash || DUMMY_PASSWORD_HASH);
+    return ok && !!hash;
+}
 export const authRouter = Router();
 // Welcome notification for new signups — fire-and-forget
 function sendWelcomeNotification(userId, name) {
@@ -63,11 +71,15 @@ authRouter.post('/login', async (req, res, next) => {
         if (!parsed.success)
             throw badRequest('Email and password required');
         const { email, password } = parsed.data;
+        const lockKey = `user:${email.trim().toLowerCase()}`;
+        assertNotLockedOut(lockKey);
         const user = await prisma.user.findUnique({ where: { email } });
-        if (!user || !user.passwordHash)
+        if (!(await passwordMatches(password, user?.passwordHash))) {
+            recordLoginFailure(lockKey);
             throw unauthorized('Invalid credentials');
-        const ok = await bcrypt.compare(password, user.passwordHash);
-        if (!ok)
+        }
+        clearLoginFailures(lockKey);
+        if (!user)
             throw unauthorized('Invalid credentials');
         const token = signToken({ sub: user.id, type: 'user', email: user.email ?? undefined });
         res.json({
@@ -85,11 +97,15 @@ authRouter.post('/admin/login', async (req, res, next) => {
         if (!parsed.success)
             throw badRequest('Email and password required');
         const { email, password } = parsed.data;
+        const lockKey = `admin:${email.trim().toLowerCase()}`;
+        assertNotLockedOut(lockKey);
         const admin = await prisma.admin.findUnique({ where: { email } });
-        if (!admin)
+        if (!(await passwordMatches(password, admin?.passwordHash))) {
+            recordLoginFailure(lockKey);
             throw unauthorized('Invalid credentials');
-        const ok = await bcrypt.compare(password, admin.passwordHash);
-        if (!ok)
+        }
+        clearLoginFailures(lockKey);
+        if (!admin)
             throw unauthorized('Invalid credentials');
         const token = signToken({ sub: admin.id, type: 'admin', email: admin.email });
         res.json({
@@ -414,11 +430,15 @@ authRouter.post('/organizer/login', async (req, res, next) => {
         if (!parsed.success)
             throw badRequest('Email and password required');
         const { email, password } = parsed.data;
+        const lockKey = `host:${email.trim().toLowerCase()}`;
+        assertNotLockedOut(lockKey);
         const organizer = await prisma.organizer.findUnique({ where: { email } });
-        if (!organizer)
+        if (!(await passwordMatches(password, organizer?.passwordHash))) {
+            recordLoginFailure(lockKey);
             throw unauthorized('Invalid credentials');
-        const ok = await bcrypt.compare(password, organizer.passwordHash);
-        if (!ok)
+        }
+        clearLoginFailures(lockKey);
+        if (!organizer)
             throw unauthorized('Invalid credentials');
         if (organizer.status === 'suspended') {
             throw unauthorized('This account has been suspended. Contact Rhoddo support.');
