@@ -31,6 +31,10 @@ model User {
   // The version of the user Terms they accepted, and when. See lib/legal.ts
   termsVersion    String?
   termsAcceptedAt DateTime?
+  // Set when the person deleted their account but had paid bookings: the row stays (with
+  // every personal detail removed) so hosts' registrations and payments still add up.
+  // See lib/accountDeletion.ts. Signed-in sessions of a deleted account stop working.
+  deletedAt       DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 

@@ -15,6 +15,7 @@ import { promosRouter } from './routes/promos.js';
 import { categoriesRouter } from './routes/categories.js';
 import { ensureDefaultCategories } from './lib/categories.js';
 import { startPaymentSweep } from './lib/payments.js';
+import { startPrivacyRetention } from './lib/privacyRetention.js';
 import { ticketsRouter } from './routes/tickets.js';
 import { meRouter, mePublicRouter } from './routes/me.js';
 import { savedEventsRouter } from './routes/savedEvents.js';
@@ -130,6 +131,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 
 const PORT = Number(process.env.PORT || 4001);
 startPaymentSweep();
+startPrivacyRetention();
 ensureDefaultCategories().catch((err) => console.error('[categories] setup failed', err));
 
 app.listen(PORT, '0.0.0.0', () => {

@@ -15,7 +15,14 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { badRequest } from './errors.js';
 
@@ -178,4 +185,53 @@ export function localPrivateFileFor(query: { key?: unknown; exp?: unknown; sig?:
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
   const file = path.join(LOCAL_PRIVATE_DIR, key);
   return fs.existsSync(file) ? file : null;
+}
+
+// ---------- Deleting private form images (privacy retention) ----------
+
+/** Every private form image under a prefix (e.g. "form/" or "form/<userId>/"), with when it was saved. */
+export async function listPrivateFormImages(prefix = 'form/'): Promise<Array<{ key: string; savedAt: Date }>> {
+  if (r2PrivateConfigured()) {
+    const out: Array<{ key: string; savedAt: Date }> = [];
+    let token: string | undefined;
+    do {
+      const page = await r2Client().send(
+        new ListObjectsV2Command({ Bucket: r2Settings()!.privateBucket, Prefix: prefix, ContinuationToken: token }),
+      );
+      for (const o of page.Contents ?? []) if (o.Key) out.push({ key: o.Key, savedAt: o.LastModified ?? new Date() });
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return out;
+  }
+  const base = path.join(LOCAL_PRIVATE_DIR, prefix);
+  if (!fs.existsSync(base)) return [];
+  const out: Array<{ key: string; savedAt: Date }> = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out.push({ key: path.relative(LOCAL_PRIVATE_DIR, full).split(path.sep).join('/'), savedAt: fs.statSync(full).mtime });
+    }
+  };
+  walk(base);
+  return out;
+}
+
+/** Permanently deletes private form images. Returns how many were deleted. */
+export async function deletePrivateFormImages(keys: string[]): Promise<number> {
+  const valid = [...new Set(keys)].filter((k) => FORM_FILE_KEY_RE.test(k));
+  if (!valid.length) return 0;
+  if (r2PrivateConfigured()) {
+    for (let i = 0; i < valid.length; i += 1000) {
+      await r2Client().send(
+        new DeleteObjectsCommand({
+          Bucket: r2Settings()!.privateBucket,
+          Delete: { Objects: valid.slice(i, i + 1000).map((Key) => ({ Key })), Quiet: true },
+        }),
+      );
+    }
+    return valid.length;
+  }
+  for (const k of valid) fs.rmSync(path.join(LOCAL_PRIVATE_DIR, k), { force: true });
+  return valid.length;
 }
