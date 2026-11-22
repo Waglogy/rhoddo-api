@@ -914,6 +914,7 @@ export async function registrationTable(eventId: string, apiBase: string, linkSe
       qty: b.qty,
       tierName: b.tier.name,
       buyerName: b.user.name,
+      buyerId: b.user.id,
       buyerEmail: b.contactEmail ?? b.user.email,
       buyerPhone: b.contactPhone ?? b.user.phone,
       formAnswers: b.formAnswers,

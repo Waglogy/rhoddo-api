@@ -333,6 +333,7 @@ export function answersToTable(
     qty: number;
     tierName: string;
     buyerName: string;
+    buyerId: string;
     buyerEmail: string | null;
     buyerPhone: string | null;
     formAnswers: string | null;
@@ -356,9 +357,10 @@ export function answersToTable(
   }
 
   const base = registration
-    ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone']
-    : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone'];
-  const baseTypes: TableColumn['type'][] = ['meta', 'datetime', 'status', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta'];
+    ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone', 'User ID']
+    : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone', 'User ID'];
+  // Keep in step with FIRST_FORM_COL in the website's RegistrationsTable.
+  const baseTypes: TableColumn['type'][] = ['meta', 'datetime', 'status', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta'];
   const header: TableColumn[] = [
     ...base.map((label, i) => ({ label, type: baseTypes[i] })),
     ...columns.map((c) => ({ label: c.label, type: c.type })),
@@ -378,6 +380,7 @@ export function answersToTable(
         b.buyerName,
         b.buyerEmail ?? '',
         b.buyerPhone ?? '',
+        b.buyerId,
         ...columns.map((c) =>
           UPLOAD_TYPES.has(c.type) && typeof answers[c.id] === 'string'
             ? fileUrls[answers[c.id] as string] ?? 'Uploaded'
