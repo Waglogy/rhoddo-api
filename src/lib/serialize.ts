@@ -139,6 +139,8 @@ export function serializeBooking(b: any) {
     userId: b.userId,
     promoCodeId: b.promoCodeId ?? null,
     createdAt: b.createdAt instanceof Date ? b.createdAt.toISOString() : b.createdAt,
+    // Razorpay's payment ID, so buyers can quote it to their bank or the organiser.
+    paymentId: b.razorpayPaymentId ?? null,
     event: b.event ? serializeEvent(b.event) : undefined,
     contactPhone: b.contactPhone ?? null,
     user: b.user ? { id: b.user.id, name: b.user.name, email: b.user.email, phone: b.user.phone ?? null } : undefined,
