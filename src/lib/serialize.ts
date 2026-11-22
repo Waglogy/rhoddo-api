@@ -81,6 +81,11 @@ export function serializeEvent(e: any) {
       ? Math.min(...e.tiers.map((t: { priceINR: number }) => t.priceINR))
       : e.priceFromINR,
     about: e.about,
+    termsText: e.termsText ?? '',
+    termsPdfUrl: e.termsPdfUrl ? publicImageUrl(e.termsPdfUrl) : null,
+    consentFormUrl: e.consentFormUrl ? publicImageUrl(e.consentFormUrl) : null,
+    registrationClosesAt:
+      e.registrationClosesAt instanceof Date ? e.registrationClosesAt.toISOString() : e.registrationClosesAt ?? null,
     tags: fromJson<string>(e.tags),
     attendees: e.attendees,
     rating: e.rating,
@@ -93,6 +98,7 @@ export function serializeEvent(e: any) {
       perks: fromJson<string>(t.perks),
       capacity: t.capacity,
       left: Math.max(0, t.capacity - t.sold),
+      minAge: t.minAge ?? null,
     })),
     venue: e.venue ? serializeVenue(e.venue) : undefined,
     // Only present when the query loaded it. null = no registration form.

@@ -15,7 +15,14 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { badRequest } from './errors.js';
 
@@ -41,6 +48,21 @@ export function imageExtension(mimetype: string): string {
 }
 
 export const isAllowedImageType = (mimetype: string) => Boolean(IMAGE_EXT[mimetype.toLowerCase()]);
+
+/** Images, or a PDF (terms, consent forms, signed forms). */
+export const isAllowedFileType = (mimetype: string) =>
+  isAllowedImageType(mimetype) || mimetype.toLowerCase() === 'application/pdf';
+
+/** The extension for an image or PDF. A PDF must really be one (it starts with "%PDF-"). */
+export function fileExtension(file: { buffer: Buffer; mimetype: string }): string {
+  if (file.mimetype.toLowerCase() === 'application/pdf') {
+    if (file.buffer.subarray(0, 5).toString('latin1') !== '%PDF-') throw badRequest('That file is not a valid PDF');
+    return 'pdf';
+  }
+  const ext = IMAGE_EXT[file.mimetype.toLowerCase()];
+  if (!ext) throw badRequest('Upload a JPG, PNG, WebP or HEIC image, or a PDF');
+  return ext;
+}
 
 function r2Settings() {
   const s = {
@@ -87,8 +109,13 @@ const newName = (ext: string) => `${Date.now()}-${randomBytes(6).toString('hex')
  * Saves a public image and returns its link. `apiBase` is the API's own address,
  * used for disk storage (e.g. http://localhost:4000).
  */
-export async function savePublicImage(file: { buffer: Buffer; mimetype: string }, apiBase: string) {
-  const ext = imageExtension(file.mimetype);
+export async function savePublicImage(
+  file: { buffer: Buffer; mimetype: string },
+  apiBase: string,
+  /** Also accept a PDF (event terms, consent forms). */
+  allowPdf = false,
+) {
+  const ext = allowPdf ? fileExtension(file) : imageExtension(file.mimetype);
   const name = newName(ext);
   if (r2PublicConfigured()) {
     const s = r2Settings()!;
@@ -97,7 +124,7 @@ export async function savePublicImage(file: { buffer: Buffer; mimetype: string }
         Bucket: s.publicBucket,
         Key: `uploads/${name}`,
         Body: file.buffer,
-        ContentType: file.mimetype,
+        ContentType: ext === 'pdf' ? 'application/pdf' : file.mimetype,
         CacheControl: 'public, max-age=31536000, immutable',
       }),
     );
@@ -111,10 +138,11 @@ export async function savePublicImage(file: { buffer: Buffer; mimetype: string }
 // ---------- Private form images ----------
 
 /** Keys look like form/<userId>/<32 hex>.<ext>. Anything else is rejected. */
-export const FORM_FILE_KEY_RE = /^form\/[A-Za-z0-9_-]{1,40}\/[a-f0-9]{32}\.(jpg|png|webp|gif|heic|heif)$/;
+export const FORM_FILE_KEY_RE = /^form\/[A-Za-z0-9_-]{1,40}\/[a-f0-9]{32}\.(jpg|png|webp|gif|heic|heif|pdf)$/;
 
-export async function savePrivateFormImage(userId: string, file: { buffer: Buffer; mimetype: string }) {
-  const ext = imageExtension(file.mimetype);
+/** Saves a photo, or a PDF when `allowPdf` (e.g. a signed consent form). */
+export async function savePrivateFormImage(userId: string, file: { buffer: Buffer; mimetype: string }, allowPdf = false) {
+  const ext = allowPdf ? fileExtension(file) : imageExtension(file.mimetype);
   const key = `form/${userId}/${randomBytes(16).toString('hex')}.${ext}`;
   if (r2PrivateConfigured()) {
     await r2Client().send(
@@ -122,7 +150,7 @@ export async function savePrivateFormImage(userId: string, file: { buffer: Buffe
         Bucket: r2Settings()!.privateBucket,
         Key: key,
         Body: file.buffer,
-        ContentType: file.mimetype,
+        ContentType: ext === 'pdf' ? 'application/pdf' : file.mimetype,
       }),
     );
   } else {
@@ -178,4 +206,53 @@ export function localPrivateFileFor(query: { key?: unknown; exp?: unknown; sig?:
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
   const file = path.join(LOCAL_PRIVATE_DIR, key);
   return fs.existsSync(file) ? file : null;
+}
+
+// ---------- Deleting private form images (privacy retention) ----------
+
+/** Every private form image under a prefix (e.g. "form/" or "form/<userId>/"), with when it was saved. */
+export async function listPrivateFormImages(prefix = 'form/'): Promise<Array<{ key: string; savedAt: Date }>> {
+  if (r2PrivateConfigured()) {
+    const out: Array<{ key: string; savedAt: Date }> = [];
+    let token: string | undefined;
+    do {
+      const page = await r2Client().send(
+        new ListObjectsV2Command({ Bucket: r2Settings()!.privateBucket, Prefix: prefix, ContinuationToken: token }),
+      );
+      for (const o of page.Contents ?? []) if (o.Key) out.push({ key: o.Key, savedAt: o.LastModified ?? new Date() });
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return out;
+  }
+  const base = path.join(LOCAL_PRIVATE_DIR, prefix);
+  if (!fs.existsSync(base)) return [];
+  const out: Array<{ key: string; savedAt: Date }> = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out.push({ key: path.relative(LOCAL_PRIVATE_DIR, full).split(path.sep).join('/'), savedAt: fs.statSync(full).mtime });
+    }
+  };
+  walk(base);
+  return out;
+}
+
+/** Permanently deletes private form images. Returns how many were deleted. */
+export async function deletePrivateFormImages(keys: string[]): Promise<number> {
+  const valid = [...new Set(keys)].filter((k) => FORM_FILE_KEY_RE.test(k));
+  if (!valid.length) return 0;
+  if (r2PrivateConfigured()) {
+    for (let i = 0; i < valid.length; i += 1000) {
+      await r2Client().send(
+        new DeleteObjectsCommand({
+          Bucket: r2Settings()!.privateBucket,
+          Delete: { Objects: valid.slice(i, i + 1000).map((Key) => ({ Key })), Quiet: true },
+        }),
+      );
+    }
+    return valid.length;
+  }
+  for (const k of valid) fs.rmSync(path.join(LOCAL_PRIVATE_DIR, k), { force: true });
+  return valid.length;
 }

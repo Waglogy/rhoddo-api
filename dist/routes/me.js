@@ -3,7 +3,8 @@ import { recordTermsAcceptance, userHasAcceptedTerms } from '../lib/legal.js';
 import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import multer from 'multer';
-import { isAllowedImageType, savePrivateFormImage } from '../lib/storage.js';
+import { isAllowedFileType, savePrivateFormImage } from '../lib/storage.js';
+import { deleteUserAccount } from '../lib/accountDeletion.js';
 import { badRequest, conflict } from '../lib/errors.js';
 import { parseEmail, sendEmailOtp, verifyEmailOtp } from '../lib/emailOtp.js';
 import { OTP_TTL_SECONDS } from '../lib/otp.js';
@@ -13,23 +14,32 @@ export const meRouter = Router();
 // Public router for account deletion — no auth required.
 // Play Store mandates a web-accessible deletion flow.
 export const mePublicRouter = Router();
+// Step 1: someone asks to delete the account with this email. We send a 6-digit code to
+// that email, so only its owner can delete it. Always answers the same, so this can't be
+// used to find out who has an account.
 mePublicRouter.post('/request-deletion', async (req, res, next) => {
     try {
-        const { email } = req.body ?? {};
-        if (!email || typeof email !== 'string') {
-            throw badRequest('Email is required');
-        }
-        const user = await prisma.user.findUnique({
-            where: { email: email.toLowerCase().trim() },
-        });
-        if (!user) {
-            // Don't reveal whether the account exists — always return success.
-            res.json({ ok: true });
-            return;
-        }
-        // Cascade delete: Prisma schema has onDelete: Cascade on all User
-        // relations (bookings, tickets, savedEvents, deviceTokens, notifications).
-        await prisma.user.delete({ where: { id: user.id } });
+        const email = parseEmail(req.body?.email);
+        const user = await prisma.user.findUnique({ where: { email }, select: { id: true, deletedAt: true } });
+        if (user && !user.deletedAt)
+            await sendEmailOtp(email, 'delete');
+        res.json({ ok: true, email });
+    }
+    catch (err) {
+        next(err);
+    }
+});
+// Step 2: the code from that email confirms it. See lib/accountDeletion.ts for what is kept.
+mePublicRouter.post('/confirm-deletion', async (req, res, next) => {
+    try {
+        const email = parseEmail(req.body?.email);
+        const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+        if (!/^\d{6}$/.test(code))
+            throw badRequest('Enter the 6-digit code from the email');
+        await verifyEmailOtp(email, code);
+        const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+        if (user)
+            await deleteUserAccount(user.id);
         res.json({ ok: true });
     }
     catch (err) {
@@ -85,15 +95,15 @@ meRouter.post('/email/verify', async (req, res, next) => {
     }
 });
 // ---------- Registration-form images ----------
-// POST /me/form-uploads (multipart, field "file"): saves a photo for an Image question in a
+// POST /me/form-uploads (multipart, field "file"): saves a photo (or a PDF, for a File question) in a
 // registration form, privately. Returns { key }, which goes into the form answers.
 // Only the event's host and admins can open it later, through links that expire.
 const formUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 8 * 1024 * 1024 },
     fileFilter: (_req, file, cb) => {
-        if (!isAllowedImageType(file.mimetype))
-            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image'));
+        if (!isAllowedFileType(file.mimetype))
+            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image, or a PDF'));
         cb(null, true);
     },
 });
@@ -113,8 +123,8 @@ meRouter.post('/form-uploads', (req, res, next) => {
             if (err)
                 throw err;
             if (!req.file)
-                throw badRequest('No image received');
-            const key = await savePrivateFormImage(userId, req.file);
+                throw badRequest('No file received');
+            const key = await savePrivateFormImage(userId, req.file, true);
             recentFormUploads.set(userId, [...recent, Date.now()]);
             res.status(201).json({ key });
         }
@@ -476,7 +486,7 @@ meRouter.delete('/notifications/:id', async (req, res, next) => {
 // all related data (bookings, tickets, saved events, device tokens, notifs).
 meRouter.delete('/', async (req, res, next) => {
     try {
-        await prisma.user.delete({ where: { id: req.auth.sub } });
+        await deleteUserAccount(req.auth.sub);
         res.json({ ok: true });
     }
     catch (err) {

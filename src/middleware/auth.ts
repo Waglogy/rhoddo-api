@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { verifyToken, TokenPayload } from '../lib/jwt.js';
 import { unauthorized, forbidden } from '../lib/errors.js';
+import { prisma } from '../db.js';
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -39,21 +40,29 @@ export function requireAuth(
   }
 }
 
-export function requireUser(
+export async function requireUser(
   req: Request,
   _res: Response,
   next: NextFunction
 ) {
   const token = readToken(req);
   if (!token) return next(unauthorized('Missing token'));
+  let payload: TokenPayload;
   try {
-    const payload = verifyToken(token);
-    if (payload.type !== 'user') return next(forbidden('User token required'));
-    req.auth = payload;
-    next();
+    payload = verifyToken(token);
   } catch {
-    next(unauthorized('Invalid token'));
+    return next(unauthorized('Invalid token'));
   }
+  if (payload.type !== 'user') return next(forbidden('User token required'));
+  try {
+    // A deleted account's old sessions (e.g. on another phone) must stop working.
+    const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { deletedAt: true } });
+    if (!user || user.deletedAt) return next(unauthorized('This account no longer exists. Please sign in again.'));
+  } catch (err) {
+    return next(err);
+  }
+  req.auth = payload;
+  next();
 }
 
 export function requireAdmin(

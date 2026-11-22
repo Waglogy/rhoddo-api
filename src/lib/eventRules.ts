@@ -13,6 +13,7 @@ export type TierInput = {
   priceINR: number;
   perks: string[];
   capacity: number;
+  minAge?: number | null;
 };
 
 /**
@@ -40,6 +41,7 @@ export async function syncEventTiers(
       priceINR: input.priceINR,
       perks: toJson(input.perks),
       capacity: input.capacity,
+      minAge: input.minAge ?? null,
     };
 
     if (match) {

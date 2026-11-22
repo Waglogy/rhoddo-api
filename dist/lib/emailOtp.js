@@ -15,7 +15,8 @@ export function parseEmail(raw) {
         throw badRequest('Enter a valid email address');
     return email;
 }
-export async function sendEmailOtp(email) {
+/** `purpose: 'delete'` words the email for deleting an account instead of signing in. */
+export async function sendEmailOtp(email, purpose = 'sign_in') {
     if (!OTP_DEV_BYPASS) {
         const recent = await prisma.emailOtpRequest.findMany({
             where: { email, createdAt: { gt: new Date(Date.now() - 60 * 60 * 1000) } },
@@ -40,12 +41,12 @@ export async function sendEmailOtp(email) {
     const minutes = Math.round(OTP_TTL_SECONDS / 60);
     const sent = await sendMail({
         to: email,
-        subject: `${code} is your Rhoddo code`,
-        text: `Your Rhoddo code is ${code}\n\nEnter it on the registration page to continue. It expires in ${minutes} minutes.\n\nIf you didn't ask for this, you can ignore this email.\n\nRhoddo`,
+        subject: purpose === 'delete' ? `${code} is your code to delete your Rhoddo account` : `${code} is your Rhoddo code`,
+        text: `Your Rhoddo code is ${code}\n\n${purpose === 'delete' ? 'Enter it on rhoddo.com/me to confirm deleting your account. This cannot be undone.' : 'Enter it on the registration page to continue.'} It expires in ${minutes} minutes.\n\nIf you didn't ask for this, you can ignore this email${purpose === 'delete' ? ' and nothing will be deleted' : ''}.\n\nRhoddo`,
         html: `<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#16201C">
   <p style="margin:0 0 16px;font-size:15px">Your Rhoddo code is</p>
   <p style="margin:0 0 16px;font-size:32px;font-weight:bold;letter-spacing:8px">${code}</p>
-  <p style="margin:0 0 16px;font-size:14px;color:#5C6862">Enter it on the registration page to continue. It expires in ${minutes} minutes.</p>
+  <p style="margin:0 0 16px;font-size:14px;color:#5C6862">${purpose === 'delete' ? 'Enter it on rhoddo.com/me to confirm deleting your account. This cannot be undone.' : 'Enter it on the registration page to continue.'} It expires in ${minutes} minutes.</p>
   <p style="margin:0;font-size:12px;color:#5C6862">If you didn't ask for this, you can ignore this email.</p>
 </div>`,
     });
