@@ -52,6 +52,7 @@ function whereFrom(query, scope) {
                 { user: { email: { contains: q, mode: 'insensitive' } } },
                 { user: { phone: { contains: q } } },
                 { user: { name: { contains: q, mode: 'insensitive' } } },
+                { userId: q },
             ],
         });
     }
@@ -93,6 +94,8 @@ function serialize(b) {
         buyer: {
             id: b.user.id,
             name: b.user.name,
+            // The account's own email, when the booking used a different contact email.
+            accountEmail: b.user.email,
             email: b.contactEmail ?? b.user.email,
             phone: b.contactPhone ?? b.user.phone,
         },
@@ -198,14 +201,14 @@ export function paymentsRouter(scopeFor) {
             const rows = await prisma.booking.findMany({ where: whereFrom(req.query, scope), include, orderBy: { createdAt: 'desc' }, take: 20000 });
             const header = [
                 'Date (IST)', 'Order', 'Status', 'Event', 'Host', 'Pass', 'Qty', 'Subtotal', 'Discount', 'Promo code',
-                'Paid', 'Rhoddo fee', 'Commission %', 'Host payout', 'Buyer', 'Email', 'Phone', 'Razorpay payment ID', 'Razorpay order ID',
+                'Paid', 'Rhoddo fee', 'Commission %', 'Host payout', 'User ID', 'User name', 'Account email', 'Contact email', 'Phone', 'Razorpay payment ID', 'Razorpay order ID',
             ];
             const lines = [header.map(csvCell).join(',')];
             for (const b of rows.map(serialize)) {
                 lines.push([
                     new Date(b.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
                     b.orderNo, b.status, b.event.title, b.host?.name ?? 'Rhoddo', b.tierName, b.qty, b.subtotal, b.discount, b.promoCode,
-                    b.total, b.platformFeeINR, b.commissionPercent, b.payoutINR, b.buyer.name, b.buyer.email, b.buyer.phone,
+                    b.total, b.platformFeeINR, b.commissionPercent, b.payoutINR, b.buyer.id, b.buyer.name, b.buyer.accountEmail, b.buyer.email, b.buyer.phone,
                     b.razorpayPaymentId, b.razorpayOrderId,
                 ].map(csvCell).join(','));
             }

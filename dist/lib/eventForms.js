@@ -319,9 +319,10 @@ fileUrls = {}) {
         }
     }
     const base = registration
-        ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone']
-        : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone'];
-    const baseTypes = ['meta', 'datetime', 'status', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta'];
+        ? ['Order', 'Registered at', 'Status', 'Pass', 'People', 'Person', 'Registered by', 'Email', 'Phone', 'User ID']
+        : ['Order', 'Booked at', 'Status', 'Pass', 'Tickets', 'Person', 'Buyer', 'Buyer email', 'Buyer phone', 'User ID'];
+    // Keep in step with FIRST_FORM_COL in the website's RegistrationsTable.
+    const baseTypes = ['meta', 'datetime', 'status', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta'];
     const header = [
         ...base.map((label, i) => ({ label, type: baseTypes[i] })),
         ...columns.map((c) => ({ label: c.label, type: c.type })),
@@ -341,6 +342,7 @@ fileUrls = {}) {
                 b.buyerName,
                 b.buyerEmail ?? '',
                 b.buyerPhone ?? '',
+                b.buyerId,
                 ...columns.map((c) => UPLOAD_TYPES.has(c.type) && typeof answers[c.id] === 'string'
                     ? fileUrls[answers[c.id]] ?? 'Uploaded'
                     : formatAnswer(answers[c.id])),
