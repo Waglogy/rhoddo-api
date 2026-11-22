@@ -49,6 +49,21 @@ export function imageExtension(mimetype: string): string {
 
 export const isAllowedImageType = (mimetype: string) => Boolean(IMAGE_EXT[mimetype.toLowerCase()]);
 
+/** Images, or a PDF (terms, consent forms, signed forms). */
+export const isAllowedFileType = (mimetype: string) =>
+  isAllowedImageType(mimetype) || mimetype.toLowerCase() === 'application/pdf';
+
+/** The extension for an image or PDF. A PDF must really be one (it starts with "%PDF-"). */
+export function fileExtension(file: { buffer: Buffer; mimetype: string }): string {
+  if (file.mimetype.toLowerCase() === 'application/pdf') {
+    if (file.buffer.subarray(0, 5).toString('latin1') !== '%PDF-') throw badRequest('That file is not a valid PDF');
+    return 'pdf';
+  }
+  const ext = IMAGE_EXT[file.mimetype.toLowerCase()];
+  if (!ext) throw badRequest('Upload a JPG, PNG, WebP or HEIC image, or a PDF');
+  return ext;
+}
+
 function r2Settings() {
   const s = {
     accountId: env('R2_ACCOUNT_ID'),
@@ -94,8 +109,13 @@ const newName = (ext: string) => `${Date.now()}-${randomBytes(6).toString('hex')
  * Saves a public image and returns its link. `apiBase` is the API's own address,
  * used for disk storage (e.g. http://localhost:4000).
  */
-export async function savePublicImage(file: { buffer: Buffer; mimetype: string }, apiBase: string) {
-  const ext = imageExtension(file.mimetype);
+export async function savePublicImage(
+  file: { buffer: Buffer; mimetype: string },
+  apiBase: string,
+  /** Also accept a PDF (event terms, consent forms). */
+  allowPdf = false,
+) {
+  const ext = allowPdf ? fileExtension(file) : imageExtension(file.mimetype);
   const name = newName(ext);
   if (r2PublicConfigured()) {
     const s = r2Settings()!;
@@ -104,7 +124,7 @@ export async function savePublicImage(file: { buffer: Buffer; mimetype: string }
         Bucket: s.publicBucket,
         Key: `uploads/${name}`,
         Body: file.buffer,
-        ContentType: file.mimetype,
+        ContentType: ext === 'pdf' ? 'application/pdf' : file.mimetype,
         CacheControl: 'public, max-age=31536000, immutable',
       }),
     );
@@ -118,10 +138,11 @@ export async function savePublicImage(file: { buffer: Buffer; mimetype: string }
 // ---------- Private form images ----------
 
 /** Keys look like form/<userId>/<32 hex>.<ext>. Anything else is rejected. */
-export const FORM_FILE_KEY_RE = /^form\/[A-Za-z0-9_-]{1,40}\/[a-f0-9]{32}\.(jpg|png|webp|gif|heic|heif)$/;
+export const FORM_FILE_KEY_RE = /^form\/[A-Za-z0-9_-]{1,40}\/[a-f0-9]{32}\.(jpg|png|webp|gif|heic|heif|pdf)$/;
 
-export async function savePrivateFormImage(userId: string, file: { buffer: Buffer; mimetype: string }) {
-  const ext = imageExtension(file.mimetype);
+/** Saves a photo, or a PDF when `allowPdf` (e.g. a signed consent form). */
+export async function savePrivateFormImage(userId: string, file: { buffer: Buffer; mimetype: string }, allowPdf = false) {
+  const ext = allowPdf ? fileExtension(file) : imageExtension(file.mimetype);
   const key = `form/${userId}/${randomBytes(16).toString('hex')}.${ext}`;
   if (r2PrivateConfigured()) {
     await r2Client().send(
@@ -129,7 +150,7 @@ export async function savePrivateFormImage(userId: string, file: { buffer: Buffe
         Bucket: r2Settings()!.privateBucket,
         Key: key,
         Body: file.buffer,
-        ContentType: file.mimetype,
+        ContentType: ext === 'pdf' ? 'application/pdf' : file.mimetype,
       }),
     );
   } else {

@@ -24,6 +24,7 @@ const createSchema = z.object({
   qty: z.number().int().min(1).max(MAX_PER_BOOKING, MAX_PER_BOOKING_MESSAGE),
   promoCode: z.string().trim().optional(),
   formAnswers: z.array(z.record(z.string(), z.unknown())).max(MAX_PER_BOOKING).optional(),
+  acceptEventTerms: z.boolean().optional(),
   email: z.string().trim().pipe(z.union([z.literal(''), z.email('Enter a valid email').max(200)])).optional(),
   phone: z.string().trim().max(20).optional(),
 });

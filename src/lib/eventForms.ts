@@ -17,10 +17,18 @@ export const FIELD_TYPES = [
   'multi_select',
   'checkbox',
   'image',
+  'file', // a photo or a PDF, e.g. a signed consent form
 ] as const;
 export type FieldType = (typeof FIELD_TYPES)[number];
 
 const CHOICE_TYPES: ReadonlySet<FieldType> = new Set(['select', 'multi_select']);
+/** Questions answered with an uploaded file. */
+export const UPLOAD_TYPES: ReadonlySet<FieldType> = new Set(['image', 'file']);
+
+/** Who a question is asked to, by age on the event day (worked out from the date of birth). */
+export const SHOW_IF = ['under18', 'adult'] as const;
+export type ShowIf = (typeof SHOW_IF)[number];
+export const ADULT_AGE = 18;
 
 const MAX_FIELDS = 30;
 const MAX_OPTIONS = 30;
@@ -33,11 +41,24 @@ const fieldSchema = z
     required: z.boolean().default(false),
     help: z.string().trim().max(200).optional(),
     options: z.array(z.string().trim().min(1).max(80)).max(MAX_OPTIONS).optional(),
-    /** Offer "Same as Person 1" for this question in group registrations (not for photos). */
+    /** Offer "Same as Person 1" for this question in group registrations (not for uploads). */
     copyable: z.boolean().optional(),
+    /** This date question is the person's date of birth: used for age rules. */
+    dob: z.boolean().optional(),
+    /** Only ask people under 18, or only 18 and over, on the event day. */
+    showIf: z.enum(SHOW_IF).optional(),
   })
   .transform((f, ctx) => {
-    f = { ...f, copyable: f.copyable && f.type !== 'image' ? true : undefined };
+    f = {
+      ...f,
+      copyable: f.copyable && !UPLOAD_TYPES.has(f.type) ? true : undefined,
+      dob: f.dob && f.type === 'date' ? true : undefined,
+      showIf: f.showIf || undefined,
+    };
+    if (f.dob && f.showIf) {
+      ctx.addIssue({ code: 'custom', message: `"${f.label}" is the date of birth, so it must be asked to everyone` });
+      return z.NEVER;
+    }
     if (CHOICE_TYPES.has(f.type)) {
       const options = [...new Set(f.options ?? [])];
       if (options.length < 2) {
@@ -61,6 +82,15 @@ export const eventFormInputSchema = z
     for (const f of form.fields) {
       if (ids.has(f.id)) ctx.addIssue({ code: 'custom', message: 'Two questions share an id' });
       ids.add(f.id);
+    }
+    const dobs = form.fields.filter((f) => f.dob);
+    if (dobs.length > 1) ctx.addIssue({ code: 'custom', message: 'Only one question can be the date of birth' });
+    if (form.fields.some((f) => f.showIf)) {
+      if (!dobs.length) {
+        ctx.addIssue({ code: 'custom', message: 'Questions asked only by age need a required date of birth question' });
+      } else if (!dobs[0].required) {
+        ctx.addIssue({ code: 'custom', message: `"${dobs[0].label}" must be required, because some questions depend on age` });
+      }
     }
   });
 
@@ -159,19 +189,44 @@ function cleanAnswer(field: FormField, raw: unknown, who: string, userId?: strin
       if (typeof raw !== 'boolean') fail('answer yes or no');
       return raw as boolean;
     }
-    case 'image': {
+    case 'image':
+    case 'file': {
       // The key from POST /me/form-uploads. It must be one this person uploaded.
-      if (typeof raw !== 'string' || !FORM_FILE_KEY_RE.test(raw)) return fail('upload the image again');
-      if (userId && !raw.startsWith(`form/${userId}/`)) return fail('upload the image again');
+      const again = field.type === 'image' ? 'upload the image again' : 'upload the file again';
+      if (typeof raw !== 'string' || !FORM_FILE_KEY_RE.test(raw)) return fail(again);
+      if (field.type === 'image' && raw.endsWith('.pdf')) return fail('upload a photo, not a PDF');
+      if (userId && !raw.startsWith(`form/${userId}/`)) return fail(again);
       return raw;
     }
   }
 }
 
+/** The calendar day of an instant in India, as YYYY-MM-DD. */
+function indiaDay(d: Date): string {
+  return new Date(d.getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+/** Age in whole years on a day, from a YYYY-MM-DD date of birth. Null if either is unusable. */
+export function ageOn(dob: unknown, on: Date): number | null {
+  if (typeof dob !== 'string' || !DATE_RE.test(dob)) return null;
+  const [by, bm, bd] = dob.split('-').map(Number);
+  const [y, m, d] = indiaDay(on).split('-').map(Number);
+  let age = y - by;
+  if (m < bm || (m === bm && d < bd)) age -= 1;
+  return age;
+}
+
+/** Whether an age-dependent question applies to someone of this age. */
+export function fieldApplies(field: Pick<FormField, 'showIf'>, age: number | null): boolean {
+  if (!field.showIf) return true;
+  if (age === null) return false;
+  return field.showIf === 'under18' ? age < ADULT_AGE : age >= ADULT_AGE;
+}
+
 /** Every uploaded-image key in a set of stored answers. */
 export function formImageKeys(stored: BookingFormAnswers | null): string[] {
   if (!stored) return [];
-  const imageIds = stored.fields.filter((f) => f.type === 'image').map((f) => f.id);
+  const imageIds = stored.fields.filter((f) => UPLOAD_TYPES.has(f.type)).map((f) => f.id);
   return stored.answers.flatMap((a) => imageIds.map((id) => a[id]).filter((v): v is string => typeof v === 'string'));
 }
 
@@ -185,6 +240,8 @@ export function validateFormAnswers(
   input: unknown,
   /** The person registering; image answers must be their own uploads. */
   userId?: string,
+  /** For age rules: the event day, and the youngest age the chosen pass allows. */
+  rules: { eventDate?: Date; minAge?: number | null; passName?: string } = {},
 ): BookingFormAnswers | null {
   if (!form) return null;
   const expected = form.perTicket ? qty : 1;
@@ -200,9 +257,27 @@ export function validateFormAnswers(
       throw badRequest(`Fill in "${form.name}" before paying`);
     }
     const who = form.perTicket && expected > 1 ? `Person ${i + 1}, ` : '';
+    const raw = entry as Record<string, unknown>;
     const cleaned: FormAnswers = {};
+    // The date of birth first, since other questions depend on it.
+    const dobField = form.fields.find((f) => f.dob);
+    let age: number | null = null;
+    if (dobField) {
+      const dob = cleanAnswer(dobField, raw[dobField.id], who, userId);
+      if (dob !== undefined && rules.eventDate) {
+        age = ageOn(dob, rules.eventDate);
+        if (age === null || age < 0 || age > 110) throw badRequest(`${who}${dobField.label}: enter a real date of birth`);
+        if (rules.minAge && age < rules.minAge) {
+          throw badRequest(
+            `${who}${rules.passName ? `the ${rules.passName} pass` : 'this pass'} is for people aged ${rules.minAge} or over on the event day`,
+          );
+        }
+      }
+    }
     for (const field of form.fields) {
-      const v = cleanAnswer(field, (entry as Record<string, unknown>)[field.id], who, userId);
+      // Questions for another age group are skipped, and anything sent for them is dropped.
+      if (!fieldApplies(field, age)) continue;
+      const v = cleanAnswer(field, raw[field.id], who, userId);
       if (v !== undefined) cleaned[field.id] = v;
     }
     return cleaned;
@@ -304,7 +379,7 @@ export function answersToTable(
         b.buyerEmail ?? '',
         b.buyerPhone ?? '',
         ...columns.map((c) =>
-          c.type === 'image' && typeof answers[c.id] === 'string'
+          UPLOAD_TYPES.has(c.type) && typeof answers[c.id] === 'string'
             ? fileUrls[answers[c.id] as string] ?? 'Uploaded'
             : formatAnswer(answers[c.id]),
         ),

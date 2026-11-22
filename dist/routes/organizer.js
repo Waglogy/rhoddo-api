@@ -18,7 +18,7 @@ import { serializeEvent, serializeVenue, serializeBooking, toJson, } from '../li
 import { computeBookingFee, effectiveCommissionPercent, summariseEventFees } from '../lib/fees.js';
 import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/eventSlug.js';
 import { isRegistrationEvent } from '../lib/eventWords.js';
-import { isAllowedImageType, savePublicImage } from '../lib/storage.js';
+import { isAllowedFileType, savePublicImage } from '../lib/storage.js';
 import { apiBaseFor, formFileUrls } from '../lib/formFiles.js';
 import { paymentsRouter } from './adminPayments.js';
 export const organizerRouter = Router();
@@ -266,8 +266,9 @@ const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
     fileFilter: (_req, file, cb) => {
-        if (!isAllowedImageType(file.mimetype)) {
-            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image'));
+        // PDFs are for event terms and consent forms.
+        if (!isAllowedFileType(file.mimetype)) {
+            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image, or a PDF'));
         }
         cb(null, true);
     },
@@ -276,7 +277,7 @@ organizerRouter.post('/upload', upload.single('file'), async (req, res, next) =>
     try {
         if (!req.file)
             throw badRequest('No file');
-        const saved = await savePublicImage(req.file, `${req.protocol}://${req.get('host')}`);
+        const saved = await savePublicImage(req.file, `${req.protocol}://${req.get('host')}`, true);
         res.status(201).json(saved);
     }
     catch (err) {
@@ -455,6 +456,8 @@ const tierInputSchema = z.object({
     priceINR: z.number().int().min(0),
     perks: z.array(z.string()).default([]),
     capacity: z.number().int().min(1).default(100),
+    /** Youngest age allowed on the event day. Needs a date-of-birth question in the form. */
+    minAge: z.number().int().min(1).max(100).nullable().optional(),
 });
 const eventSchema = z.object({
     title: z.string().min(1),
@@ -474,6 +477,15 @@ const eventSchema = z.object({
     published: z.boolean().default(true),
     tiers: z.array(tierInputSchema).min(1),
     slug: z.string().max(200).optional(),
+    // The host's own terms, and printable forms. See prepareSale.
+    termsText: z.string().max(30000).default(''),
+    termsPdfUrl: z.string().url().nullable().optional(),
+    consentFormUrl: z.string().url().nullable().optional(),
+    registrationClosesAt: z
+        .string()
+        .refine((v) => !Number.isNaN(Date.parse(v)), 'Enter a valid closing date')
+        .nullable()
+        .optional(),
 });
 async function eventFeeSummaries(events, hostPercent) {
     const rows = await prisma.booking.groupBy({
@@ -588,6 +600,10 @@ organizerRouter.post('/events', async (req, res, next) => {
                 colorHint: d.colorHint,
                 priceFromINR: d.priceFromINR,
                 about: d.about,
+                termsText: d.termsText.trim(),
+                termsPdfUrl: d.termsPdfUrl ?? null,
+                consentFormUrl: d.consentFormUrl ?? null,
+                registrationClosesAt: d.registrationClosesAt ? new Date(d.registrationClosesAt) : null,
                 tags: toJson(d.tags),
                 published: false,
                 reviewStatus: 'pending',
@@ -597,6 +613,7 @@ organizerRouter.post('/events', async (req, res, next) => {
                         priceINR: t.priceINR,
                         perks: toJson(t.perks),
                         capacity: t.capacity,
+                        minAge: t.minAge ?? null,
                     })),
                 },
             },
@@ -707,6 +724,12 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
                     ...(d.colorHint !== undefined && { colorHint: d.colorHint }),
                     ...(d.priceFromINR !== undefined && { priceFromINR: d.priceFromINR }),
                     ...(d.about !== undefined && { about: d.about }),
+                    ...(d.termsText !== undefined && { termsText: d.termsText.trim() }),
+                    ...(d.termsPdfUrl !== undefined && { termsPdfUrl: d.termsPdfUrl }),
+                    ...(d.consentFormUrl !== undefined && { consentFormUrl: d.consentFormUrl }),
+                    ...(d.registrationClosesAt !== undefined && {
+                        registrationClosesAt: d.registrationClosesAt ? new Date(d.registrationClosesAt) : null,
+                    }),
                     ...(d.tags !== undefined && { tags: toJson(d.tags) }),
                     slug,
                     published,

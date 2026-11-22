@@ -3,7 +3,7 @@ import { recordTermsAcceptance, userHasAcceptedTerms } from '../lib/legal.js';
 import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import multer from 'multer';
-import { isAllowedImageType, savePrivateFormImage } from '../lib/storage.js';
+import { isAllowedFileType, savePrivateFormImage } from '../lib/storage.js';
 import { deleteUserAccount } from '../lib/accountDeletion.js';
 import { badRequest, conflict } from '../lib/errors.js';
 import { parseEmail, sendEmailOtp, verifyEmailOtp } from '../lib/emailOtp.js';
@@ -95,15 +95,15 @@ meRouter.post('/email/verify', async (req, res, next) => {
     }
 });
 // ---------- Registration-form images ----------
-// POST /me/form-uploads (multipart, field "file"): saves a photo for an Image question in a
+// POST /me/form-uploads (multipart, field "file"): saves a photo (or a PDF, for a File question) in a
 // registration form, privately. Returns { key }, which goes into the form answers.
 // Only the event's host and admins can open it later, through links that expire.
 const formUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 8 * 1024 * 1024 },
     fileFilter: (_req, file, cb) => {
-        if (!isAllowedImageType(file.mimetype))
-            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image'));
+        if (!isAllowedFileType(file.mimetype))
+            return cb(new Error('Upload a JPG, PNG, WebP or HEIC image, or a PDF'));
         cb(null, true);
     },
 });
@@ -123,8 +123,8 @@ meRouter.post('/form-uploads', (req, res, next) => {
             if (err)
                 throw err;
             if (!req.file)
-                throw badRequest('No image received');
-            const key = await savePrivateFormImage(userId, req.file);
+                throw badRequest('No file received');
+            const key = await savePrivateFormImage(userId, req.file, true);
             recentFormUploads.set(userId, [...recent, Date.now()]);
             res.status(201).json({ key });
         }

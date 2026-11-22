@@ -26,6 +26,7 @@ function whenText(date: Date, endDate: Date | null): string {
 function answerText(v: AnswerValue | undefined, type?: string): string {
   if (v === undefined || v === '') return '—';
   if (type === 'image') return 'Photo uploaded';
+  if (type === 'file') return 'File uploaded';
   if (typeof v === 'boolean') return v ? 'Yes' : 'No';
   if (Array.isArray(v)) return v.length ? v.join(', ') : '—';
   return String(v);

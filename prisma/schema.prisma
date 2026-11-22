@@ -228,32 +228,37 @@ model Venue {
 // ---------- Events & Ticket Tiers ----------
 
 model Event {
-  id                String    @id @default(cuid())
-  title             String
+  id                   String    @id @default(cuid())
+  title                String
   // Short link name for rhoddo.com/r/<slug>. See lib/eventSlug.ts. Older events may have none.
-  slug              String?   @unique
-  tagline           String
-  category          String // "music" | "food" | "cultural" | "resort" | "adventure" | "festival"
-  district          String
-  date              DateTime
-  endDate           DateTime?
-  hostName          String
-  image             String
-  gallery           String    @default("[]") // JSON array of URLs
-  colorHint         String    @default("#C8402B")
-  priceFromINR      Int
-  about             String
-  tags              String    @default("[]") // JSON array
-  attendees         Int       @default(0)
-  rating            Float?
-  published         Boolean   @default(true)
-  showFirstRank     Int? // set by admins: higher comes first in the app, null = normal order
+  slug                 String?   @unique
+  tagline              String
+  category             String // "music" | "food" | "cultural" | "resort" | "adventure" | "festival"
+  district             String
+  date                 DateTime
+  endDate              DateTime?
+  hostName             String
+  image                String
+  gallery              String    @default("[]") // JSON array of URLs
+  colorHint            String    @default("#C8402B")
+  priceFromINR         Int
+  about                String
+  tags                 String    @default("[]") // JSON array
+  attendees            Int       @default(0)
+  rating               Float?
+  published            Boolean   @default(true)
+  showFirstRank        Int? // set by admins: higher comes first in the app, null = normal order
   // pending | approved | rejected. Every host event is reviewed once by an admin before it
   // can go live. Stored in the old culturalStatus column, which held the same values.
-  reviewStatus      String    @default("approved") @map("culturalStatus")
-  commissionPercent Float? // Rhoddo's cut of each booking, set by the admin who approves the event
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  reviewStatus         String    @default("approved") @map("culturalStatus")
+  commissionPercent    Float? // Rhoddo's cut of each booking, set by the admin who approves the event
+  // The host's own terms. When termsText is set, buyers must accept it before registering.
+  termsText            String    @default("")
+  termsPdfUrl          String? // optional PDF of the full terms (public link)
+  consentFormUrl       String? // optional printable consent form (public link), e.g. a parent's consent for under-18s
+  registrationClosesAt DateTime? // no new registrations after this; null = until the event starts
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
   promoSlides PromoSlide[]
   form        EventForm?
@@ -318,6 +323,7 @@ model TicketTier {
   perks    String @default("[]") // JSON array
   capacity Int    @default(100)
   sold     Int    @default(0)
+  minAge   Int? // youngest age allowed on the event day, checked against the form's date of birth
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -351,6 +357,7 @@ model Booking {
   contactEmail            String? // where the confirmation email goes, when given at checkout
   contactPhone            String? // mobile number typed at checkout on the website, not verified
   confirmationEmailSentAt DateTime? // set once the confirmation email has been handed to the mail service
+  eventTermsAcceptedAt    DateTime? // when the buyer accepted the event's own terms at checkout
   createdAt               DateTime  @default(now())
 
   userId String

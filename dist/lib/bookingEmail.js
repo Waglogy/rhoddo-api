@@ -20,6 +20,8 @@ function answerText(v, type) {
         return '—';
     if (type === 'image')
         return 'Photo uploaded';
+    if (type === 'file')
+        return 'File uploaded';
     if (typeof v === 'boolean')
         return v ? 'Yes' : 'No';
     if (Array.isArray(v))

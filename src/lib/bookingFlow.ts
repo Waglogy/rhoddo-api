@@ -39,7 +39,13 @@ export type SaleInput = {
   email?: string;
   /** Mobile number typed on the website, for the host. Not verified. */
   phone?: string;
+  /** The buyer ticked "I accept the event's terms". Required when the event has terms. */
+  acceptEventTerms?: boolean;
 };
+
+/** True when the event has its own terms that people must accept before registering. */
+export const eventHasTerms = (event: { termsText: string; termsPdfUrl: string | null }) =>
+  Boolean(event.termsText.trim() || event.termsPdfUrl);
 
 /** Everything that decides whether this sale may happen, and what it costs. */
 export async function prepareSale(input: SaleInput, userId?: string) {
@@ -51,6 +57,13 @@ export async function prepareSale(input: SaleInput, userId?: string) {
   const { event } = tier;
   if (!event.published || event.reviewStatus !== 'approved') throw notFound('Event not found');
   if (eventHasEnded(event.date, event.endDate)) throw conflict('This event has already ended');
+  if (event.registrationClosesAt && event.registrationClosesAt.getTime() <= Date.now()) {
+    throw conflict(`${eventWords(event.category).registration ? 'Registration' : 'Booking'} for this event has closed`);
+  }
+  if (eventHasTerms(event) && input.acceptEventTerms !== true) {
+    // The website always sends it, so this mostly reaches older app versions.
+    throw badRequest("Please accept this event's terms and conditions first. In the app? Register on rhoddo.com.");
+  }
   const organizer = event.venue.organizer;
   if (organizer && organizer.status !== 'approved') {
     throw conflict(`This event isn't taking ${eventWords(event.category).bookings} right now`);
@@ -61,9 +74,10 @@ export async function prepareSale(input: SaleInput, userId?: string) {
     input.qty,
     input.formAnswers,
     userId,
+    { eventDate: event.date, minAge: tier.minAge, passName: tier.name },
   );
   for (const key of formImageKeys(formAnswers)) {
-    if (!(await privateFormImageExists(key))) throw badRequest('One of your images did not upload. Please add it again.');
+    if (!(await privateFormImageExists(key))) throw badRequest('One of your files did not upload. Please add it again.');
   }
 
   const subtotal = tier.priceINR * input.qty;
@@ -96,6 +110,7 @@ export async function prepareSale(input: SaleInput, userId?: string) {
     discount,
     promoCodeId,
     formAnswers,
+    eventTermsAcceptedAt: eventHasTerms(event) ? new Date() : null,
     contactEmail: input.email?.trim().toLowerCase() || null,
     contactPhone: input.phone?.trim() ? parseIndianPhone(input.phone) : null,
     total: Math.max(0, subtotal - discount), // what the buyer pays, with no fee on top
@@ -145,6 +160,7 @@ export async function holdSeats(
       tierId: sale.tier.id,
       promoCodeId: sale.promoCodeId,
       formAnswers: sale.formAnswers ? JSON.stringify(sale.formAnswers) : null,
+      eventTermsAcceptedAt: sale.eventTermsAcceptedAt,
       contactEmail: sale.contactEmail,
       contactPhone: sale.contactPhone,
     },

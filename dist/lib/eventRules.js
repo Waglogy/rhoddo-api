@@ -20,6 +20,7 @@ export async function syncEventTiers(tx, eventId, tiers) {
             priceINR: input.priceINR,
             perks: toJson(input.perks),
             capacity: input.capacity,
+            minAge: input.minAge ?? null,
         };
         if (match) {
             if (input.capacity < match.sold) {
