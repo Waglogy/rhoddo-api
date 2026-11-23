@@ -59,6 +59,22 @@ export function publicApiBase(): string {
   return process.env.NODE_ENV === 'production' ? 'https://api.rhoddo.com' : '';
 }
 
+/**
+ * Perks were once saved split at every comma, so "₹15,000" became "₹15" and "000 / …".
+ * Glue a piece that starts with a 2- or 3-digit group back onto the number before it.
+ */
+export function joinSplitAmounts(perks: string[]): string[] {
+  const out: string[] = [];
+  for (const perk of perks) {
+    const prev = out[out.length - 1];
+    // 2 or 3 digits: Indian amounts group in twos above a thousand (₹3,14,000).
+    if (prev !== undefined && /\d$/.test(prev) && /^\d{2,3}(?!\d)/.test(perk)) out[out.length - 1] = `${prev},${perk}`;
+    else out.push(perk);
+  }
+  // "₹15, 000" (a space after the comma) reads as two numbers: tidy it to "₹15,000".
+  return out.map((p) => p.replace(/(\d),\s+(\d{2,3})(?!\d)/g, '$1,$2'));
+}
+
 // Convert a Prisma Event record to the shape the mobile app expects.
 export function serializeEvent(e: any) {
   return {
@@ -97,7 +113,7 @@ export function serializeEvent(e: any) {
       id: t.id,
       name: t.name,
       priceINR: t.priceINR,
-      perks: fromJson<string>(t.perks),
+      perks: joinSplitAmounts(fromJson<string>(t.perks)),
       capacity: t.capacity,
       left: Math.max(0, t.capacity - t.sold),
       minAge: t.minAge ?? null,

@@ -636,9 +636,6 @@ adminRouter.put('/categories/:id', async (req, res, next) => {
     const current = await prisma.category.findUnique({ where: { id: String(req.params.id) } });
     if (!current) throw notFound('Category not found');
     const d = onlySent(parsed.data, req.body);
-    if (current.key === PROTECTED_CATEGORY && d.active === false) {
-      throw badRequest('Cultural events have special rules, so this category always stays on');
-    }
     const category = await prisma.category.update({ where: { id: current.id }, data: d });
     res.json({ category });
   } catch (err) {
