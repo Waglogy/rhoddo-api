@@ -10,10 +10,9 @@ export const PROTECTED_CATEGORY = 'cultural';
 // Sports comes first: Rhoddo launches with marathons, runs and races.
 const DEFAULT_CATEGORIES = [
   { key: 'sports', label: 'Sports', subtitle: 'runs & races', icon: 'bicycle', tint: '#8CA8D1' },
-  { key: 'music', label: 'Live Music', subtitle: 'gigs & nights', icon: 'musical-notes', tint: '#D1364B' },
+  { key: 'workshop', label: 'Workshops', subtitle: 'hands-on', icon: 'construct', tint: '#4A9C7F' },
   { key: 'food', label: 'Food & Dining', subtitle: 'chef tables', icon: 'restaurant', tint: '#E8B84A' },
   { key: 'cultural', label: 'Cultural', subtitle: 'heritage & rituals', icon: 'color-palette', tint: '#5B7FB9' },
-  { key: 'workshop', label: 'Workshops', subtitle: 'hands-on', icon: 'construct', tint: '#4A9C7F' },
   { key: 'festival', label: 'Festivals', subtitle: 'seasonal', icon: 'sparkles', tint: '#E8576A' },
   { key: 'adventure', label: 'Adventure', subtitle: 'trek & ride', icon: 'trail-sign', tint: '#2E6E5B' },
   { key: 'resort', label: 'Stays & Retreats', subtitle: 'weekend stays', icon: 'bed', tint: '#B88A1F' },
