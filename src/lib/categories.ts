@@ -3,7 +3,7 @@
 import { prisma } from '../db.js';
 import { badRequest } from './errors.js';
 
-/** Fee and review rules depend on this one, so it can be edited but never removed. */
+/** Older events and data use this key, so it can be edited and hidden but never deleted. */
 export const PROTECTED_CATEGORY = 'cultural';
 
 /** Images are left empty so the app keeps its built-in artwork until an admin uploads new ones. */
