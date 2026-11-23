@@ -70,6 +70,8 @@ export function serializeEvent(e: any) {
     district: e.district,
     date: e.date instanceof Date ? e.date.toISOString() : e.date,
     showFirstRank: e.showFirstRank ?? null,
+    // When the event was added, so "newest first" lists work.
+    createdAt: e.createdAt instanceof Date ? e.createdAt.toISOString() : e.createdAt ?? null,
     endDate: e.endDate instanceof Date ? e.endDate.toISOString() : e.endDate,
     venueId: e.venueId,
     hostName: e.hostName,
