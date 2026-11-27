@@ -22,10 +22,18 @@ setInterval(() => {
   for (const [key, w] of buckets) if (w.resetAt <= now) buckets.delete(key);
 }, 10 * 60 * 1000).unref();
 
-/** Middleware allowing `max` calls per IP in each `windowMs`, counted under `name`. */
-export function rateLimit(name: string, max: number, windowMs: number) {
+/**
+ * Middleware allowing `max` calls in each `windowMs`, counted under `name`: per IP, or per
+ * whatever `keyOf` returns (e.g. the signed-in account).
+ */
+export function rateLimit(
+  name: string,
+  max: number,
+  windowMs: number,
+  keyOf: (req: Request) => string | null | undefined = clientIp,
+) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${name}:${clientIp(req) ?? 'unknown'}`;
+    const key = `${name}:${keyOf(req) ?? 'unknown'}`;
     const now = Date.now();
     let w = buckets.get(key);
     if (!w || w.resetAt <= now) {

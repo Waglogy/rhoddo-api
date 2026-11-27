@@ -138,6 +138,10 @@ model Organizer {
   razorpayKeyId        String?
   razorpayKeySecretEnc String? // AES-256-GCM, see lib/secretBox.ts. Never send this to any client.
   razorpayKeysAddedAt  DateTime?
+  // The keys used before the last change or removal. A buyer's late UPI payment can still
+  // arrive on an order made with them, so they're kept to settle or refund it. See lib/payments.ts
+  razorpayPrevKeyId        String?
+  razorpayPrevKeySecretEnc String? // AES-256-GCM, like razorpayKeySecretEnc. Never send to any client.
   // Rhoddo's cut of each booking, in percent (e.g. 7.5). Set by an admin when approving
   // the host, and used as the starting rate for each of their events. See lib/fees.ts
   commissionPercent    Float?

@@ -2,6 +2,7 @@ import { onlySent } from '../lib/onlySent.js';
 import { assertCategoryAllowed } from '../lib/categories.js';
 import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
 import { RazorpayKeysRejected, checkKeys } from '../lib/razorpay.js';
+import { LATE_PAYMENT_WINDOW } from '../lib/payments.js';
 import { encryptSecret } from '../lib/secretBox.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -89,6 +90,33 @@ async function assertNoCheckoutsInProgress(organizerId: string) {
   }
 }
 
+/**
+ * Only one set of previous keys is kept. Changing keys again while a late payment could
+ * still arrive on an order made with the previous ones would lose the way to settle it.
+ */
+async function assertPreviousKeysNotNeeded(org: { id: string; razorpayPrevKeyId: string | null }) {
+  if (!org.razorpayPrevKeyId) return;
+  const since = new Date(Date.now() - LATE_PAYMENT_WINDOW);
+  const latest = await prisma.booking.findFirst({
+    where: {
+      razorpayKeyId: org.razorpayPrevKeyId,
+      razorpayOrderId: { not: null },
+      status: { in: ['pending', 'expired'] },
+      createdAt: { gt: since },
+      event: { venue: { organizerId: org.id } },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+  if (latest) {
+    const until = new Date(latest.createdAt.getTime() + LATE_PAYMENT_WINDOW);
+    throw conflict(
+      `You changed your Razorpay keys recently and a buyer's payment may still arrive on the old ones. ` +
+        `You can change them again after ${until.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })}.`,
+    );
+  }
+}
+
 organizerRouter.put('/payments/razorpay', async (req, res, next) => {
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
@@ -110,12 +138,16 @@ organizerRouter.put('/payments/razorpay', async (req, res, next) => {
       throw err;
     }
 
+    const switching = !!org.razorpayKeyId && keyId !== org.razorpayKeyId;
+    if (switching) await assertPreviousKeysNotNeeded(org);
     const updated = await prisma.organizer.update({
       where: { id: org.id },
       data: {
         razorpayKeyId: keyId,
         razorpayKeySecretEnc: encryptSecret(keySecret),
         razorpayKeysAddedAt: new Date(),
+        // Kept so late payments on orders made with the old keys can still be settled.
+        ...(switching && { razorpayPrevKeyId: org.razorpayKeyId, razorpayPrevKeySecretEnc: org.razorpayKeySecretEnc }),
       },
     });
     res.json({ payments: paymentsSummary(updated) });
@@ -138,9 +170,16 @@ organizerRouter.delete('/payments/razorpay', async (req, res, next) => {
     if (livePaidEvents > 0) {
       throw conflict('Unpublish your paid events before removing your keys.');
     }
+    if (org.razorpayKeyId) await assertPreviousKeysNotNeeded(org);
     const updated = await prisma.organizer.update({
       where: { id: org.id },
-      data: { razorpayKeyId: null, razorpayKeySecretEnc: null, razorpayKeysAddedAt: null },
+      data: {
+        razorpayKeyId: null,
+        razorpayKeySecretEnc: null,
+        razorpayKeysAddedAt: null,
+        // Kept so late payments on orders made with these keys can still be settled.
+        ...(org.razorpayKeyId && { razorpayPrevKeyId: org.razorpayKeyId, razorpayPrevKeySecretEnc: org.razorpayKeySecretEnc }),
+      },
     });
     res.json({ payments: paymentsSummary(updated) });
   } catch (err) {

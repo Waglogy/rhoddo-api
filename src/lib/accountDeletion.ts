@@ -8,6 +8,9 @@
 
 import { prisma } from '../db.js';
 import { deletePrivateFormImages, listPrivateFormImages } from './storage.js';
+import { abandonCheckout, LATE_PAYMENT_WINDOW } from './payments.js';
+import { releaseHold } from './bookingFlow.js';
+import { conflict } from './errors.js';
 
 /** Booking statuses that are real money records and must survive an account deletion. */
 const KEEP_STATUSES = ['confirmed', 'refunded', 'needs_refund'];
@@ -16,7 +19,26 @@ export async function deleteUserAccount(userId: string): Promise<'deleted' | 'an
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, deletedAt: true } });
   if (!user || user.deletedAt) return 'not_found';
 
-  const paid = await prisma.booking.count({ where: { userId, status: { in: KEEP_STATUSES } } });
+  // A checkout in progress: keep it if they paid (it becomes a sale), otherwise give the seats
+  // back. Deleting it outright lost the seats for good and any payment that then arrived.
+  const inProgress = await prisma.booking.findMany({
+    where: { userId, status: 'pending' },
+    select: { id: true, razorpayOrderId: true },
+  });
+  for (const b of inProgress) {
+    try {
+      if (b.razorpayOrderId) await abandonCheckout(b.id);
+      else await releaseHold(b.id);
+    } catch {
+      throw conflict('A payment of yours is still being checked. Please try again in a few minutes.');
+    }
+  }
+
+  // Also kept: recent checkouts a late UPI payment could still arrive on, so it can be
+  // matched and the buyer refunded or given their place.
+  const lateWindow = { status: 'expired', razorpayOrderId: { not: null }, createdAt: { gt: new Date(Date.now() - LATE_PAYMENT_WINDOW) } };
+  const keep = { OR: [{ status: { in: KEEP_STATUSES } }, lateWindow] };
+  const paid = await prisma.booking.count({ where: { userId, ...keep } });
   let result: 'deleted' | 'anonymised';
   if (paid === 0) {
     // Cascades to everything else (unpaid checkouts, saved events, devices, notifications).
@@ -24,7 +46,7 @@ export async function deleteUserAccount(userId: string): Promise<'deleted' | 'an
     result = 'deleted';
   } else {
     await prisma.$transaction([
-      prisma.booking.deleteMany({ where: { userId, status: { notIn: KEEP_STATUSES } } }),
+      prisma.booking.deleteMany({ where: { userId, NOT: keep } }),
       prisma.booking.updateMany({
         where: { userId },
         data: { formAnswers: null, contactEmail: null, contactPhone: null },
