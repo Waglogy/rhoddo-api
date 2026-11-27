@@ -5,7 +5,7 @@
 import { randomBytes } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
-import { badRequest, conflict, notFound } from './errors.js';
+import { badRequest, conflict, notFound, HttpError } from './errors.js';
 import { eventHasEnded } from './eventRules.js';
 import { computeBookingFee, effectiveCommissionPercent } from './fees.js';
 import { formImageKeys, parseStoredForm, validateFormAnswers } from './eventForms.js';
@@ -25,6 +25,12 @@ export const MAX_PER_BOOKING_MESSAGE = `You can add up to ${MAX_PER_BOOKING} peo
 export const HOLD_MINUTES = 15;
 /** Stops one person reserving a whole event by repeatedly starting checkout. */
 export const MAX_ACTIVE_HOLDS_PER_USER = 3;
+/**
+ * Most free places one person can hold at one event, across all their bookings. Stops one
+ * account taking every free place at a free event, 5 at a time. Paid tickets aren't
+ * limited this way: payment already makes that costly.
+ */
+export const MAX_FREE_PER_PERSON_PER_EVENT = 10;
 /** Bookings people should see. Unfinished and abandoned checkouts aren't sales. */
 export const VISIBLE_BOOKING_STATUSES = ['confirmed', 'cancelled', 'refunded', 'needs_refund'];
 
@@ -81,26 +87,9 @@ export async function prepareSale(input: SaleInput, userId?: string) {
   }
 
   const subtotal = tier.priceINR * input.qty;
-  let discount = 0;
-  let promoCodeId: string | null = null;
-  if (input.promoCode) {
-    const promo = await prisma.promoCode.findUnique({
-      where: { eventId_code: { eventId: input.eventId, code: input.promoCode.toUpperCase() } },
-    });
-    if (!promo) throw badRequest('Invalid promo code');
-    if (!promo.active) throw badRequest('This promo is not active');
-    const now = new Date();
-    if (promo.startsAt && promo.startsAt > now) throw badRequest('Promo not yet active');
-    if (promo.endsAt && promo.endsAt < now) throw badRequest('Promo has expired');
-    if (promo.maxRedemptions && promo.redeemedCount >= promo.maxRedemptions) {
-      throw badRequest('Promo fully redeemed');
-    }
-    discount =
-      promo.kind === 'percent'
-        ? Math.floor((subtotal * promo.amount) / 100)
-        : Math.min(subtotal, promo.amount * input.qty);
-    promoCodeId = promo.id;
-  }
+  const { discount, promoCodeId } = input.promoCode
+    ? await applyPromo({ eventId: input.eventId, code: input.promoCode, subtotal, qty: input.qty, userId })
+    : { discount: 0, promoCodeId: null };
 
   return {
     tier,
@@ -115,6 +104,64 @@ export async function prepareSale(input: SaleInput, userId?: string) {
     contactPhone: input.phone?.trim() ? parseIndianPhone(input.phone) : null,
     total: Math.max(0, subtotal - discount), // what the buyer pays, with no fee on top
   };
+}
+
+// ---------- Promo codes ----------
+//
+// Checked in one place for the price preview, free bookings and paid checkout. Wrong
+// codes are counted per account, so nobody can try code after code (FREE100, VIP,
+// STAFF...) to find the private discounts hosts give to particular people.
+
+const MAX_PROMO_MISSES = 10;
+const PROMO_MISS_WINDOW_MS = 60 * 60 * 1000;
+const promoMisses = new Map<string, { count: number; firstAt: number }>();
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, m] of promoMisses) if (now - m.firstAt > PROMO_MISS_WINDOW_MS) promoMisses.delete(key);
+}, 10 * 60 * 1000).unref();
+
+function assertPromoTriesLeft(userId: string | undefined) {
+  const m = userId ? promoMisses.get(userId) : undefined;
+  if (m && Date.now() - m.firstAt <= PROMO_MISS_WINDOW_MS && m.count >= MAX_PROMO_MISSES) {
+    throw new HttpError(429, 'Too many promo codes tried. Please try again in an hour.');
+  }
+}
+
+function recordPromoMiss(userId: string | undefined) {
+  if (!userId) return;
+  const m = promoMisses.get(userId);
+  if (m && Date.now() - m.firstAt <= PROMO_MISS_WINDOW_MS) m.count += 1;
+  else promoMisses.set(userId, { count: 1, firstAt: Date.now() });
+}
+
+/** The discount a promo code gives, or a 400 saying why it can't be used. */
+export async function applyPromo(args: {
+  eventId: string;
+  code: string;
+  subtotal: number;
+  qty: number;
+  userId?: string;
+}): Promise<{ discount: number; promoCodeId: string }> {
+  assertPromoTriesLeft(args.userId);
+  const promo = await prisma.promoCode.findUnique({
+    where: { eventId_code: { eventId: args.eventId, code: args.code.trim().toUpperCase() } },
+  });
+  if (!promo) {
+    recordPromoMiss(args.userId);
+    throw badRequest('Invalid promo code');
+  }
+  if (!promo.active) throw badRequest('This promo is not active');
+  const now = new Date();
+  if (promo.startsAt && promo.startsAt > now) throw badRequest('Promo not yet active');
+  if (promo.endsAt && promo.endsAt < now) throw badRequest('Promo has expired');
+  if (promo.maxRedemptions && promo.redeemedCount >= promo.maxRedemptions) {
+    throw badRequest('Promo fully redeemed');
+  }
+  const discount =
+    promo.kind === 'percent'
+      ? Math.floor((args.subtotal * promo.amount) / 100)
+      : Math.min(args.subtotal, promo.amount * args.qty);
+  return { discount: Math.min(discount, args.subtotal), promoCodeId: promo.id };
 }
 
 const notEnoughLeft = (category: string) =>
@@ -135,6 +182,44 @@ async function takePromo(tx: Tx, promoCodeId: string): Promise<boolean> {
   return taken === 1;
 }
 
+/**
+ * Order numbers buyers quote, e.g. TSH-CMWZ-3F9A1C07B2. The random part is 10 characters
+ * (about a trillion values): the 4 from the event id barely vary, because event ids start
+ * with a timestamp, so they add almost nothing.
+ */
+async function newOrderNo(tx: Tx, eventId: string): Promise<string> {
+  for (let i = 0; i < 5; i++) {
+    const orderNo = `TSH-${eventId.slice(0, 4).toUpperCase()}-${randomBytes(5).toString('hex').toUpperCase()}`;
+    if (!(await tx.booking.findUnique({ where: { orderNo }, select: { id: true } }))) return orderNo;
+  }
+  throw conflict('Could not create your order. Please try again.');
+}
+
+/**
+ * Free places: one person can't hold more than MAX_FREE_PER_PERSON_PER_EVENT at one event.
+ * Locks the person's row first, so two bookings sent at once are counted one after the other.
+ */
+export async function assertFreePlacesLeftForPerson(
+  tx: Tx,
+  args: { userId: string; eventId: string; qty: number; category: string },
+) {
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${args.userId} FOR UPDATE`;
+  const held = await tx.booking.aggregate({
+    where: { userId: args.userId, eventId: args.eventId, total: 0, status: { in: ['pending', 'confirmed'] } },
+    _sum: { qty: true },
+  });
+  const already = held._sum.qty ?? 0;
+  if (already + args.qty > MAX_FREE_PER_PERSON_PER_EVENT) {
+    const what = eventWords(args.category).registration ? 'places' : 'tickets';
+    const left = Math.max(0, MAX_FREE_PER_PERSON_PER_EVENT - already);
+    throw conflict(
+      left === 0
+        ? `You already have ${already} ${what} for this event, the most one person can have.`
+        : `You already have ${already} ${what} for this event. You can add ${left} more.`,
+    );
+  }
+}
+
 /** Reserves the seats and promo and creates a pending booking. */
 export async function holdSeats(
   tx: Tx,
@@ -147,7 +232,7 @@ export async function holdSeats(
   }
   return tx.booking.create({
     data: {
-      orderNo: `TSH-${sale.event.id.slice(0, 4).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`,
+      orderNo: await newOrderNo(tx, sale.event.id),
       status: 'pending',
       qty: args.qty,
       subtotal: sale.subtotal,
@@ -273,9 +358,12 @@ export function notifyBookingConfirmed(booking: {
   event: { id: string; title: string; date: Date; category?: string; tiers: Array<{ id: string; name: string }> };
 }): void {
   const w = eventWords(booking.event.category);
+  // India time, like the confirmation email: the server runs on UTC, which shows the
+  // previous day for events between midnight and 5:30 am.
   const when = new Date(booking.event.date).toLocaleDateString('en-IN', {
     day: 'numeric',
     month: 'short',
+    timeZone: 'Asia/Kolkata',
   });
   const tierName = booking.event.tiers.find((t) => t.id === booking.tierId)?.name ?? (w.registration ? 'Pass' : 'Tickets');
   sendPushToUser({

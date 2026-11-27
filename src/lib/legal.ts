@@ -3,6 +3,7 @@
 // agree to again: everyone is then asked to accept the new version.
 
 import type { Request } from 'express';
+import { clientIp } from './clientIp.js';
 import { prisma } from '../db.js';
 import { HttpError } from './errors.js';
 
@@ -34,7 +35,9 @@ export const termsRequired = (who: 'user' | 'host') =>
 export async function recordTermsAcceptance(kind: 'user' | 'host', subjectId: string, req: Request) {
   const version = kind === 'host' ? HOST_TERMS_VERSION : USER_TERMS_VERSION;
   const acceptedAt = new Date();
-  const ip = (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() || req.ip || null;
+  // The visitor's real IP, including for the website (lib/clientIp.ts). A user can't
+  // record a made-up IP by sending their own X-Forwarded-For.
+  const ip = clientIp(req);
   const userAgent = req.headers['user-agent']?.slice(0, 300) ?? null;
   await prisma.$transaction([
     kind === 'host'

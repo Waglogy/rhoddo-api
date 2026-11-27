@@ -8,6 +8,12 @@ const WINDOW_MS = 15 * 60 * 1000;
 
 const failures = new Map<string, { count: number; firstAt: number }>();
 
+// Forget failures older than the window now and then, so the map doesn't grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of failures) if (now - entry.firstAt > WINDOW_MS) failures.delete(key);
+}, 10 * 60 * 1000).unref();
+
 export function assertNotLockedOut(key: string): void {
   const entry = failures.get(key);
   if (!entry) return;

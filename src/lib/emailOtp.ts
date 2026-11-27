@@ -8,15 +8,13 @@ import { sendMail } from './mailer.js';
 import {
   OTP_DEV_BYPASS,
   OTP_MAX_ATTEMPTS,
+  OTP_MAX_CODES_PER_HOUR,
   OTP_RESEND_COOLDOWN_SECONDS,
   OTP_TTL_SECONDS,
   compareOtp,
   generateOtpCode,
   hashOtp,
 } from './otp.js';
-
-/** At most this many codes per address per hour, so the form can't be used to flood an inbox. */
-const MAX_CODES_PER_HOUR = 5;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -39,7 +37,8 @@ export async function sendEmailOtp(email: string, purpose: 'sign_in' | 'delete' 
     if (ageSec < OTP_RESEND_COOLDOWN_SECONDS) {
       throw new HttpError(429, `Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - ageSec)}s before requesting another code`);
     }
-    if (recent.length >= MAX_CODES_PER_HOUR) {
+    // So the form can't be used to flood an inbox.
+    if (recent.length >= OTP_MAX_CODES_PER_HOUR) {
       throw new HttpError(429, 'Too many codes sent to this email. Try again in an hour.');
     }
   }
@@ -83,23 +82,60 @@ export async function verifyEmailOtp(email: string, code: string): Promise<void>
   });
   if (!otp) throw badRequest('No active code. Request a new one.');
   if (otp.expiresAt.getTime() < Date.now()) throw badRequest('Code expired. Request a new one.');
-  if (otp.attempts >= OTP_MAX_ATTEMPTS) throw new HttpError(429, 'Too many attempts. Request a new code.');
 
-  if (!(await compareOtp(code, otp.codeHash))) {
-    await prisma.emailOtpRequest.update({ where: { id: otp.id }, data: { attempts: { increment: 1 } } });
-    throw unauthorized('Incorrect code');
-  }
-  await prisma.emailOtpRequest.update({ where: { id: otp.id }, data: { consumed: true } });
+  // Count the attempt first, atomically (see verifyPhoneOtp for why).
+  const counted = await prisma.emailOtpRequest.updateMany({
+    where: { id: otp.id, consumed: false, attempts: { lt: OTP_MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (counted.count === 0) throw new HttpError(429, 'Too many attempts. Request a new code.');
+
+  if (!(await compareOtp(code, otp.codeHash))) throw unauthorized('Incorrect code');
+
+  const used = await prisma.emailOtpRequest.updateMany({ where: { id: otp.id, consumed: false }, data: { consumed: true } });
+  if (used.count === 0) throw badRequest('This code was already used. Request a new one.');
 }
 
+// ---------- An account holding an email it never proved ----------
+//
+// Someone just proved they own an email, and an older account has that email unverified.
+// It is either their own (password sign-up never verified the email) or an impostor's
+// (someone typed in their email). We can't tell which, so:
+//  - If the password is the account's only way in (no proven phone, no Google), hand it
+//    over: the owner gets their bookings back, and with the password deleted and every
+//    old session signed out, an impostor has no way left in.
+//  - Otherwise someone else proved something on it, so it stays theirs: the email moves
+//    off it and the owner gets a separate account.
+
+type UnverifiedHolder = { phoneVerified: boolean; googleSub: string | null };
+
+/** True when the account can be handed over safely (its only way in is a password). */
+export const canHandOver = (u: UnverifiedHolder) => !u.phoneVerified && !u.googleSub;
+
 /**
- * The account for a verified email. Same rule as Google sign-in: an existing account
- * is used only if it had verified this email too. An email someone merely typed into
- * a profile moves to the person who just proved they own it.
+ * Fields that hand an account to the person who proved its email: verified, no password,
+ * no unproved phone, and every existing session signed out. Tokens carry whole seconds,
+ * so the cut-off is rounded down to keep the new owner's token (issued next) working.
+ */
+export const handOverData = () => ({
+  emailVerified: true,
+  passwordHash: null,
+  phone: null,
+  tokensValidFrom: new Date(Math.floor(Date.now() / 1000) * 1000),
+});
+
+/**
+ * The account for a verified email. Same rule as Google sign-in: an account that had
+ * verified this email is used as it is; one that hadn't is handed over or loses the
+ * email, as explained above.
  */
 export async function userForVerifiedEmail(email: string) {
   const existing = await prisma.user.findUnique({ where: { email } });
   if (existing?.emailVerified) return { user: existing, isNewUser: false };
+  if (existing && canHandOver(existing)) {
+    const user = await prisma.user.update({ where: { id: existing.id }, data: handOverData() });
+    return { user, isNewUser: false };
+  }
   if (existing) await prisma.user.update({ where: { id: existing.id }, data: { email: null } });
   const user = await prisma.user.create({ data: { email, emailVerified: true, name: 'Traveller' } });
   return { user, isNewUser: true };

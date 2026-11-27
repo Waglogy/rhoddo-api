@@ -6,6 +6,7 @@ import { sendOtpViaFast2Sms } from './fast2sms.js';
 import {
   OTP_DEV_BYPASS,
   OTP_MAX_ATTEMPTS,
+  OTP_MAX_CODES_PER_HOUR,
   OTP_RESEND_COOLDOWN_SECONDS,
   OTP_TTL_SECONDS,
   compareOtp,
@@ -32,21 +33,23 @@ export async function assertPhoneFreeForHost(phone: string, ownOrganizerId?: str
 }
 
 export async function sendPhoneOtp(phoneE164: string): Promise<void> {
-  // Cooldown: don't re-send if the most recent request is <45s old.
-  // Skipped under the dev bypass so testers aren't rate-limited.
-  const last = OTP_DEV_BYPASS
-    ? null
-    : await prisma.otpRequest.findFirst({
-        where: { phone: phoneE164 },
-        orderBy: { createdAt: 'desc' },
-      });
-  if (last) {
-    const ageSec = (Date.now() - last.createdAt.getTime()) / 1000;
+  // Limits per number: one code every 45s, and at most 5 an hour. Each SMS costs money and
+  // lands on someone's phone. Skipped under the dev bypass so testers aren't rate-limited.
+  if (!OTP_DEV_BYPASS) {
+    const recent = await prisma.otpRequest.findMany({
+      where: { phone: phoneE164, createdAt: { gt: new Date(Date.now() - 60 * 60 * 1000) } },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    const ageSec = recent[0] ? (Date.now() - recent[0].createdAt.getTime()) / 1000 : Infinity;
     if (ageSec < OTP_RESEND_COOLDOWN_SECONDS) {
       throw new HttpError(
         429,
         `Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - ageSec)}s before requesting another code`
       );
+    }
+    if (recent.length >= OTP_MAX_CODES_PER_HOUR) {
+      throw new HttpError(429, 'Too many codes sent to this number. Try again in an hour.');
     }
   }
 
@@ -88,21 +91,24 @@ export async function verifyPhoneOtp(phoneE164: string, code: string): Promise<v
   if (otp.expiresAt.getTime() < Date.now()) {
     throw badRequest('Code expired — request a new one');
   }
-  if (otp.attempts >= OTP_MAX_ATTEMPTS) {
+
+  // Count this attempt BEFORE checking the code, in one database step that only succeeds
+  // while attempts are under the limit. Reading the count and adding to it afterwards let
+  // hundreds of guesses sent at the same moment all pass the check.
+  const counted = await prisma.otpRequest.updateMany({
+    where: { id: otp.id, consumed: false, attempts: { lt: OTP_MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (counted.count === 0) {
     throw new HttpError(429, 'Too many attempts — request a new code');
   }
 
-  const ok = await compareOtp(code, otp.codeHash);
-  if (!ok) {
-    await prisma.otpRequest.update({
-      where: { id: otp.id },
-      data: { attempts: { increment: 1 } },
-    });
-    throw unauthorized('Incorrect code');
-  }
+  if (!(await compareOtp(code, otp.codeHash))) throw unauthorized('Incorrect code');
 
-  await prisma.otpRequest.update({
-    where: { id: otp.id },
+  // Use it up. Only one request can do this, so a code signs in once.
+  const used = await prisma.otpRequest.updateMany({
+    where: { id: otp.id, consumed: false },
     data: { consumed: true },
   });
+  if (used.count === 0) throw badRequest('This code was already used — request a new one');
 }

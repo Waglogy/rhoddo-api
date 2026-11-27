@@ -35,6 +35,9 @@ model User {
   // every personal detail removed) so hosts' registrations and payments still add up.
   // See lib/accountDeletion.ts. Signed-in sessions of a deleted account stop working.
   deletedAt       DateTime?
+  // Sign-in tokens issued before this moment no longer work (signs out every device).
+  // Set when an account is handed to the person who proved its email. See lib/emailOtp.ts
+  tokensValidFrom DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
