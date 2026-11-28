@@ -24,6 +24,7 @@ import { assertSlugFree, cleanSlugInput, uniqueSlugFromTitle } from '../lib/even
 import { isAllowedFileType, savePublicImage } from '../lib/storage.js';
 import { apiBaseFor } from '../lib/formFiles.js';
 import { adminPaymentsRouter } from './adminPayments.js';
+import { assertDatesInOrder, bookingsBlockingDeletion, eventSchema, url } from '../lib/eventInput.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
@@ -117,14 +118,14 @@ adminRouter.get('/stats', async (_req, res, next) => {
 // ---------- Venues CRUD ----------
 
 const venueSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1).max(150),
   kind: z.enum(['restaurant', 'resort', 'hall', 'monastery', 'outdoor']),
-  district: z.string().min(1),
-  address: z.string().min(1),
-  image: z.string().url(),
-  cover: z.string().url(),
+  district: z.string().min(1).max(80),
+  address: z.string().min(1).max(300),
+  image: url(),
+  cover: url(),
   rating: z.number().min(0).max(5).default(4.5),
-  blurb: z.string().min(1),
+  blurb: z.string().min(1).max(2000),
 });
 
 adminRouter.get('/venues', async (_req, res, next) => {
@@ -169,8 +170,14 @@ adminRouter.put('/venues/:id', async (req, res, next) => {
   }
 });
 
+// Deleting a venue deletes its events, and with them every booking and ticket. Not while any
+// of those hold sales or money records (same rule as hosts, see lib/eventInput.ts). Removing
+// a whole host and everything they own goes through DELETE /organizers/:id instead.
 adminRouter.delete('/venues/:id', async (req, res, next) => {
   try {
+    if ((await bookingsBlockingDeletion({ event: { venueId: String(req.params.id) } })) > 0) {
+      throw conflict("This venue has events with bookings or payments on record, so it can't be deleted. Unpublish its events instead.");
+    }
     await prisma.venue.delete({ where: { id: String(req.params.id) } });
     res.json({ ok: true });
   } catch (err) {
@@ -179,45 +186,6 @@ adminRouter.delete('/venues/:id', async (req, res, next) => {
 });
 
 // ---------- Events CRUD ----------
-
-const tierInputSchema = z.object({
-  id: z.string().optional(),
-  name: z.string().min(1),
-  priceINR: z.number().int().min(0),
-  perks: z.array(z.string()).default([]),
-  capacity: z.number().int().min(1).default(100),
-  /** Youngest age allowed on the event day. Needs a date-of-birth question in the form. */
-  minAge: z.number().int().min(1).max(100).nullable().optional(),
-});
-
-const eventSchema = z.object({
-  title: z.string().min(1),
-  tagline: z.string().min(1),
-  category: z.string().min(1, 'Please choose a category'),
-  district: z.string().min(1),
-  date: z.string(), // ISO
-  endDate: z.string().optional(),
-  venueId: z.string(),
-  hostName: z.string().min(1),
-  image: z.string().url(),
-  gallery: z.array(z.string().url()).max(4, 'Add up to 4 extra photos').default([]),
-  colorHint: z.string().default('#C8402B'),
-  priceFromINR: z.number().int().min(0),
-  about: z.string().min(1),
-  tags: z.array(z.string()).default([]),
-  published: z.boolean().default(true),
-  tiers: z.array(tierInputSchema).min(1),
-  slug: z.string().max(200).optional(),
-  // The host's own terms, and printable forms. See prepareSale.
-  termsText: z.string().max(30000).default(''),
-  termsPdfUrl: z.string().url().nullable().optional(),
-  consentFormUrl: z.string().url().nullable().optional(),
-  registrationClosesAt: z
-    .string()
-    .refine((v) => !Number.isNaN(Date.parse(v)), 'Enter a valid closing date')
-    .nullable()
-    .optional(),
-});
 
 adminRouter.get('/events', async (_req, res, next) => {
   try {
@@ -296,13 +264,35 @@ adminRouter.get('/events/:id/form-responses.csv', async (req, res, next) => {
 
 const HOST_NOT_APPROVED = "This host isn't approved yet, so their event can't be published";
 
-/** False when a venue belongs to a host who isn't approved. Rhoddo's own venues are fine. */
-async function venueHostApproved(venueId: string): Promise<boolean> {
+/**
+ * Everything an event needs before it can be live, checked the same way by every admin
+ * route that can publish (create, edit, the publish button): reviewed, its host approved
+ * and (for paid passes) able to take payments, and not already over. Rhoddo's own venues
+ * have no host, so only the review and the date apply to them.
+ */
+async function assertCanGoLive(e: {
+  venueId: string;
+  reviewStatus: string;
+  date: Date;
+  endDate: Date | null;
+  tiers: Array<{ priceINR: number }>;
+  wasPublished: boolean;
+}) {
+  if (e.reviewStatus !== 'approved') throw badRequest('Approve this event before publishing it');
   const venue = await prisma.venue.findUnique({
-    where: { id: venueId },
-    select: { organizer: { select: { status: true } } },
+    where: { id: e.venueId },
+    select: { organizer: { select: { status: true, razorpayKeyId: true } } },
   });
-  return !venue?.organizer || venue.organizer.status === 'approved';
+  if (!venue) throw badRequest('That venue no longer exists');
+  if (venue.organizer) {
+    if (venue.organizer.status !== 'approved') throw badRequest(HOST_NOT_APPROVED);
+    if (!venue.organizer.razorpayKeyId && e.tiers.some((t) => t.priceINR > 0)) {
+      throw badRequest("This host hasn't added their Razorpay keys, so a paid event can't go live yet");
+    }
+  }
+  if (!e.wasPublished && eventHasEnded(e.date, e.endDate)) {
+    throw badRequest("This event's date has passed. Change the date to publish it.");
+  }
 }
 
 adminRouter.post('/events', async (req, res, next) => {
@@ -311,7 +301,18 @@ adminRouter.post('/events', async (req, res, next) => {
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const d = parsed.data;
     await assertCategoryAllowed(d.category);
-    if (d.published && !(await venueHostApproved(d.venueId))) throw badRequest(HOST_NOT_APPROVED);
+    assertDatesInOrder(new Date(d.date), d.endDate ? new Date(d.endDate) : null);
+    if (d.published) {
+      // Admin-created events count as reviewed (reviewStatus defaults to approved).
+      await assertCanGoLive({
+        venueId: d.venueId,
+        reviewStatus: 'approved',
+        date: new Date(d.date),
+        endDate: d.endDate ? new Date(d.endDate) : null,
+        tiers: d.tiers,
+        wasPublished: false,
+      });
+    }
     const slug = d.slug ? cleanSlugInput(d.slug) : await uniqueSlugFromTitle(prisma, d.title);
     if (d.slug) await assertSlugFree(prisma, slug);
 
@@ -365,11 +366,19 @@ adminRouter.put('/events/:id', async (req, res, next) => {
     const existing = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
     if (!existing) throw notFound('Event not found');
     if (d.category !== undefined) await assertCategoryAllowed(d.category, existing.category);
-    if (
-      (d.published ?? existing.published) &&
-      !(await venueHostApproved(d.venueId ?? existing.venueId))
-    ) {
-      throw badRequest(HOST_NOT_APPROVED);
+    const date = d.date !== undefined ? new Date(d.date) : existing.date;
+    const endDate = d.endDate !== undefined ? (d.endDate ? new Date(d.endDate) : null) : existing.endDate;
+    assertDatesInOrder(date, endDate);
+    // Saving the form with "published" on must pass the same checks as the Publish button.
+    if (d.published ?? existing.published) {
+      await assertCanGoLive({
+        venueId: d.venueId ?? existing.venueId,
+        reviewStatus: existing.reviewStatus,
+        date,
+        endDate,
+        tiers: d.tiers ?? (await prisma.ticketTier.findMany({ where: { eventId: existing.id } })),
+        wasPublished: existing.published,
+      });
     }
     // Older events get a link name the first time they're saved.
     const slug = d.slug
@@ -423,6 +432,10 @@ adminRouter.put('/events/:id', async (req, res, next) => {
 
 adminRouter.delete('/events/:id', async (req, res, next) => {
   try {
+    // Same rule as hosts: deleting would erase its bookings, tickets and payment records.
+    if ((await bookingsBlockingDeletion({ eventId: String(req.params.id) })) > 0) {
+      throw conflict("This event has bookings or payments on record, so it can't be deleted. Unpublish it instead.");
+    }
     await prisma.event.delete({ where: { id: String(req.params.id) } });
     res.json({ ok: true });
   } catch (err) {
@@ -442,11 +455,15 @@ adminRouter.patch('/events/:id/publish', async (req, res, next) => {
     if (!parsed.success) throw badRequest('published must be a boolean');
     const current = await prisma.event.findUnique({ where: { id: String(req.params.id) } });
     if (!current) throw notFound('Event not found');
-    if (parsed.data.published && current.reviewStatus !== 'approved') {
-      throw badRequest('Approve this event before publishing it');
-    }
-    if (parsed.data.published && !(await venueHostApproved(current.venueId))) {
-      throw badRequest(HOST_NOT_APPROVED);
+    if (parsed.data.published) {
+      await assertCanGoLive({
+        venueId: current.venueId,
+        reviewStatus: current.reviewStatus,
+        date: current.date,
+        endDate: current.endDate,
+        tiers: await prisma.ticketTier.findMany({ where: { eventId: current.id } }),
+        wasPublished: current.published,
+      });
     }
     const event = await prisma.event.update({
       where: { id: String(req.params.id) },
@@ -1131,15 +1148,16 @@ async function resolveAudience(params: {
 }): Promise<string[]> {
   const { audience, eventId, district, category } = params;
 
+  // Deleted accounts (kept only to hold their past bookings) never get notifications.
   if (audience === 'all_users') {
-    const rows = await prisma.user.findMany({ select: { id: true } });
+    const rows = await prisma.user.findMany({ where: { deletedAt: null }, select: { id: true } });
     return rows.map((r) => r.id);
   }
 
   if (audience === 'event_attendees') {
     if (!eventId) throw badRequest('eventId required for event_attendees');
     const rows = await prisma.booking.findMany({
-      where: { eventId, status: 'confirmed' },
+      where: { eventId, status: 'confirmed', user: { deletedAt: null } },
       select: { userId: true },
       distinct: ['userId'],
     });
@@ -1149,7 +1167,7 @@ async function resolveAudience(params: {
   if (audience === 'district_users') {
     if (!district) throw badRequest('district required for district_users');
     const rows = await prisma.booking.findMany({
-      where: { status: 'confirmed', event: { district } },
+      where: { status: 'confirmed', event: { district }, user: { deletedAt: null } },
       select: { userId: true },
       distinct: ['userId'],
     });
@@ -1159,7 +1177,7 @@ async function resolveAudience(params: {
   if (audience === 'category_interest') {
     if (!category) throw badRequest('category required for category_interest');
     const rows = await prisma.booking.findMany({
-      where: { status: 'confirmed', event: { category } },
+      where: { status: 'confirmed', event: { category }, user: { deletedAt: null } },
       select: { userId: true },
       distinct: ['userId'],
     });
@@ -1168,6 +1186,9 @@ async function resolveAudience(params: {
 
   return [];
 }
+
+/** How many notifications are sent at the same time. */
+const PUSH_BATCH = 25;
 
 // POST /admin/notifications/send
 adminRouter.post('/notifications/send', async (req, res, next) => {
@@ -1187,27 +1208,22 @@ adminRouter.post('/notifications/send', async (req, res, next) => {
     const finalRoute = route ?? (eventId ? `/event/${eventId}` : undefined);
     const data: Record<string, unknown> = finalRoute ? { route: finalRoute } : {};
 
-    // Fire-and-forget sends — we don't want one bad token to block the whole
-    // blast. Track a rough success counter for the UI.
+    // One failed send never stops the rest. Sent a batch at a time: starting thousands at
+    // once overloads the database and Expo's push service (which then drops them).
     let queued = 0;
     let failed = 0;
-    await Promise.all(
-      userIds.map(async (userId) => {
-        try {
-          await sendPushToUser({
-            userId,
-            kind: 'nudge',
-            eventId: eventId,
-            title,
-            body,
-            data,
-          });
-          queued++;
-        } catch {
-          failed++;
-        }
-      }),
-    );
+    for (let i = 0; i < userIds.length; i += PUSH_BATCH) {
+      await Promise.all(
+        userIds.slice(i, i + PUSH_BATCH).map(async (userId) => {
+          try {
+            await sendPushToUser({ userId, kind: 'nudge', eventId, title, body, data });
+            queued++;
+          } catch {
+            failed++;
+          }
+        }),
+      );
+    }
 
     res.json({ queued, failed, audienceCount: userIds.length });
   } catch (err) {

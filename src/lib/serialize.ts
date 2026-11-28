@@ -138,6 +138,21 @@ export function serializeVenue(v: any) {
   };
 }
 
+/**
+ * A booking as a host sees it: the buyer's name and the contact details they gave for this
+ * booking, but not their own account email or user id, which they never chose to share
+ * with the host (e.g. when booking for a friend). Admins and the buyer get serializeBooking.
+ */
+export function serializeBookingForHost(b: any) {
+  const { userId: _userId, ...full } = serializeBooking(b);
+  return {
+    ...full,
+    user: b.user
+      ? { name: b.user.name, email: b.contactEmail ?? b.user.email ?? null, phone: b.contactPhone ?? b.user.phone ?? null }
+      : undefined,
+  };
+}
+
 export function serializeBooking(b: any) {
   return {
     id: b.id,

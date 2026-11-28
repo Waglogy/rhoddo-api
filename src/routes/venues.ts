@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { prisma } from '../db.js';
 import { serializeVenue, serializeEvent } from '../lib/serialize.js';
 import { notFound } from '../lib/errors.js';
+import { PUBLIC_EVENT, attendeesByEvent } from '../lib/publicEvents.js';
 
 export const venuesRouter = Router();
 
@@ -26,16 +27,18 @@ venuesRouter.get('/:id', async (req, res, next) => {
       where: { id: String(req.params.id), ...PUBLIC_VENUE },
       include: {
         events: {
-          where: { published: true },
+          // Same rule as the catalogue (lib/publicEvents.ts), not just "published".
+          where: PUBLIC_EVENT,
           include: { tiers: true },
           orderBy: { date: 'asc' },
         },
       },
     });
     if (!venue) throw notFound('Venue not found');
+    const attendees = await attendeesByEvent(venue.events.map((e) => e.id));
     res.json({
       venue: serializeVenue(venue),
-      events: venue.events.map(serializeEvent),
+      events: venue.events.map((e) => serializeEvent({ ...e, attendees: attendees.get(e.id) ?? 0 })),
     });
   } catch (err) {
     next(err);

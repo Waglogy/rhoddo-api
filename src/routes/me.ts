@@ -130,24 +130,20 @@ const formUpload = multer({
   },
 });
 
-/** Uploads per person per hour, so nobody can fill the bucket. Resets when the API restarts. */
-const FORM_UPLOADS_PER_HOUR = 40;
-const recentFormUploads = new Map<string, number[]>();
+/**
+ * Uploads per person per hour, so nobody can fill the bucket. Uses the shared limiter: the
+ * old hand-made counter was only updated after an upload finished (so many sent at once all
+ * got through) and never forgot anyone.
+ */
+const limitFormUploads = rateLimit('form-upload', 40, 60 * 60 * 1000, (req) => req.auth?.sub);
 
-meRouter.post('/form-uploads', (req, res, next) => {
+meRouter.post('/form-uploads', limitFormUploads, (req, res, next) => {
   const userId = req.auth!.sub;
-  const hourAgo = Date.now() - 60 * 60 * 1000;
-  const recent = (recentFormUploads.get(userId) ?? []).filter((t) => t > hourAgo);
-  if (recent.length >= FORM_UPLOADS_PER_HOUR) {
-    res.status(429).json({ error: 'Too many uploads. Try again in a while.' });
-    return;
-  }
   formUpload.single('file')(req, res, async (err?: unknown) => {
     try {
       if (err) throw err;
       if (!req.file) throw badRequest('No file received');
       const key = await savePrivateFormImage(userId, req.file, true);
-      recentFormUploads.set(userId, [...recent, Date.now()]);
       res.status(201).json({ key });
     } catch (e) {
       next(e);
