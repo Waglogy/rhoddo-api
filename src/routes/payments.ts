@@ -17,9 +17,13 @@ import { abandonCheckout, hostKeys, keysForBooking, settlePayment, type SettleRe
 import { createOrder, isValidCheckoutSignature } from '../lib/razorpay.js';
 import { eventWords } from '../lib/eventWords.js';
 import { MAX_PER_BOOKING, MAX_PER_BOOKING_MESSAGE } from '../lib/bookingFlow.js';
+import { rateLimit } from '../lib/rateLimit.js';
 
 export const paymentsRouter = Router();
 paymentsRouter.use(requireUser);
+
+/** Each checkout opens an order in the host's Razorpay account, so starting one is limited per account. */
+const limitCheckouts = rateLimit('checkout', 20, 15 * 60 * 1000, (req) => req.auth?.sub);
 
 const createOrderSchema = z.object({
   eventId: z.string(),
@@ -33,7 +37,7 @@ const createOrderSchema = z.object({
 });
 
 // POST /payments/create-order: holds the seats and opens a Razorpay order on the host's account.
-paymentsRouter.post('/create-order', async (req, res, next) => {
+paymentsRouter.post('/create-order', limitCheckouts, async (req, res, next) => {
   try {
     const parsed = createOrderSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
@@ -44,18 +48,20 @@ paymentsRouter.post('/create-order', async (req, res, next) => {
     if (sale.total <= 0) throw conflict(eventWords(sale.event.category).registration ? 'This registration is free, so no payment is needed' : 'These tickets are free, so no payment is needed');
     const keys = hostKeys(sale.organizer ?? { razorpayKeyId: null, razorpayKeySecretEnc: null });
 
-    const activeHolds = await prisma.booking.count({
-      where: { userId, status: 'pending', holdExpiresAt: { gt: new Date() } },
-    });
-    if (activeHolds >= MAX_ACTIVE_HOLDS_PER_USER) {
-      throw new HttpError(429, 'You have checkouts in progress. Finish them or try again in a few minutes.');
-    }
-
-    await rememberCheckoutEmail(userId, parsed.data.email);
     const holdExpiresAt = new Date(Date.now() + HOLD_MINUTES * 60 * 1000);
-    const booking = await prisma.$transaction((tx) =>
-      holdSeats(tx, sale, { userId, qty: parsed.data.qty, holdExpiresAt }),
-    );
+    const booking = await prisma.$transaction(async (tx) => {
+      // Counted and held in one locked step: with a separate count, checkouts started at
+      // the same moment all saw "none in progress" and could hold far more than the limit.
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+      const activeHolds = await tx.booking.count({
+        where: { userId, status: 'pending', holdExpiresAt: { gt: new Date() } },
+      });
+      if (activeHolds >= MAX_ACTIVE_HOLDS_PER_USER) {
+        throw new HttpError(429, 'You have checkouts in progress. Finish them or try again in a few minutes.');
+      }
+      return holdSeats(tx, sale, { userId, qty: parsed.data.qty, holdExpiresAt });
+    });
+    await rememberCheckoutEmail(userId, parsed.data.email);
 
     // Razorpay is called outside the transaction, so a slow response doesn't lock seats for everyone.
     const amountPaise = sale.total * 100;

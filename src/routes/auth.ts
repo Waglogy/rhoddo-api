@@ -10,7 +10,16 @@ import { sendPushToUser } from '../lib/push.js';
 import { OTP_TTL_SECONDS } from '../lib/otp.js';
 import { parseIndianPhone, sendPhoneOtp, verifyPhoneOtp, assertPhoneFreeForHost } from '../lib/phoneOtp.js';
 import { assertNotLockedOut, clearLoginFailures, recordLoginFailure } from '../lib/loginThrottle.js';
-import { parseEmail, sendEmailOtp, userForVerifiedEmail, verifyEmailOtp } from '../lib/emailOtp.js';
+import { canHandOver, handOverData, parseEmail, sendEmailOtp, userForVerifiedEmail, verifyEmailOtp } from '../lib/emailOtp.js';
+import { rateLimit } from '../lib/rateLimit.js';
+
+// Per-IP limits (lib/rateLimit.ts), on top of the per-email / per-number limits.
+// Sending a code costs money (SMS) or floods an inbox, so those are the tightest.
+const HOUR = 60 * 60 * 1000;
+const limitCodeSends = rateLimit('auth-send-code', 20, HOUR);
+const limitCodeChecks = rateLimit('auth-check-code', 60, HOUR);
+const limitLogins = rateLimit('auth-login', 50, 15 * 60 * 1000);
+const limitSignups = rateLimit('auth-signup', 20, HOUR);
 
 // Password logins (buyers, hosts, admins): 5 wrong passwords for the same email lock that
 // email for 15 minutes (lib/loginThrottle.ts). Unknown emails are checked against a dummy hash
@@ -20,6 +29,20 @@ async function passwordMatches(password: string, hash: string | null | undefined
   const ok = await bcrypt.compare(password, hash || DUMMY_PASSWORD_HASH);
   return ok && !!hash;
 }
+
+// Emails are stored lowercased. Older accounts made through password sign-up may still have
+// capitals, so fall back to a case-insensitive match to keep them able to sign in.
+const emailMatch = (email: string) => ({ equals: email, mode: 'insensitive' as const });
+const findUserByEmail = async (email: string) =>
+  (await prisma.user.findUnique({ where: { email } })) ?? prisma.user.findFirst({ where: { email: emailMatch(email) } });
+const findAdminByEmail = async (email: string) =>
+  (await prisma.admin.findUnique({ where: { email } })) ?? prisma.admin.findFirst({ where: { email: emailMatch(email) } });
+const findOrganizerByEmail = async (email: string) =>
+  (await prisma.organizer.findUnique({ where: { email } })) ??
+  prisma.organizer.findFirst({ where: { email: emailMatch(email) } });
+
+/** Trimmed, lowercased email, so Bob@x.com and bob@x.com are one account. */
+const emailField = () => z.string().trim().toLowerCase().email();
 
 export const authRouter = Router();
 
@@ -34,32 +57,33 @@ function sendWelcomeNotification(userId: string, name: string) {
   }).catch(() => {});
 }
 
+// No phone here: a number is only ever attached to an account by proving it with an SMS code
+// (/otp/verify). Accepting a typed-in number would let someone claim another person's.
 const registerSchema = z.object({
-  email: z.string().email(),
+  email: emailField(),
   name: z.string().min(1).max(80),
   password: z.string().min(8).max(100),
-  phone: z.string().optional(),
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
+  email: emailField(),
   password: z.string().min(1),
 });
 
-authRouter.post('/register', async (req, res, next) => {
+authRouter.post('/register', limitSignups, async (req, res, next) => {
   try {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     }
-    const { email, name, password, phone } = parsed.data;
+    const { email, name, password } = parsed.data;
 
-    const existing = await prisma.user.findUnique({ where: { email } });
+    const existing = await findUserByEmail(email);
     if (existing) throw conflict('An account with this email already exists');
 
     const passwordHash = await bcrypt.hash(password, 10);
     const user = await prisma.user.create({
-      data: { email, name, passwordHash, phone },
+      data: { email, name, passwordHash },
     });
 
     sendWelcomeNotification(user.id, user.name);
@@ -74,15 +98,15 @@ authRouter.post('/register', async (req, res, next) => {
   }
 });
 
-authRouter.post('/login', async (req, res, next) => {
+authRouter.post('/login', limitLogins, async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Email and password required');
 
     const { email, password } = parsed.data;
-    const lockKey = `user:${email.trim().toLowerCase()}`;
+    const lockKey = `user:${email}`;
     assertNotLockedOut(lockKey);
-    const user = await prisma.user.findUnique({ where: { email } });
+    const user = await findUserByEmail(email);
     if (!(await passwordMatches(password, user?.passwordHash))) {
       recordLoginFailure(lockKey);
       throw unauthorized('Invalid credentials');
@@ -100,15 +124,15 @@ authRouter.post('/login', async (req, res, next) => {
   }
 });
 
-authRouter.post('/admin/login', async (req, res, next) => {
+authRouter.post('/admin/login', limitLogins, async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Email and password required');
 
     const { email, password } = parsed.data;
-    const lockKey = `admin:${email.trim().toLowerCase()}`;
+    const lockKey = `admin:${email}`;
     assertNotLockedOut(lockKey);
-    const admin = await prisma.admin.findUnique({ where: { email } });
+    const admin = await findAdminByEmail(email);
     if (!(await passwordMatches(password, admin?.passwordHash))) {
       recordLoginFailure(lockKey);
       throw unauthorized('Invalid credentials');
@@ -146,7 +170,7 @@ const googleSchema = z.object({
   idToken: z.string().min(10),
 });
 
-authRouter.post('/google', async (req, res, next) => {
+authRouter.post('/google', limitLogins, async (req, res, next) => {
   try {
     if (googleAllowedAudiences.length === 0) {
       throw new HttpError(500, 'Google auth not configured on server');
@@ -178,9 +202,11 @@ authRouter.post('/google', async (req, res, next) => {
     let user = await prisma.user.findUnique({ where: { googleSub } });
 
     // 2) Otherwise link an existing account with the same email, but only when both
-    //    sides have verified it. Emails typed into a profile or at checkout aren't
-    //    verified, and linking on those would let someone put another person's email
-    //    on their own account and receive that person's Google sign-in.
+    //    sides have verified it, or when the account can be handed over safely (its only
+    //    way in is a password, which is deleted; see lib/emailOtp.ts). Emails typed into a
+    //    profile or at checkout aren't verified, and linking on those without that rule
+    //    would let someone put another person's email on their own account and receive
+    //    that person's Google sign-in.
     let emailForNewUser: string | null = email;
     if (!user && email) {
       const existing = await prisma.user.findUnique({ where: { email } });
@@ -188,6 +214,11 @@ authRouter.post('/google', async (req, res, next) => {
         user = await prisma.user.update({
           where: { id: existing.id },
           data: { googleSub, avatarUrl: existing.avatarUrl ?? avatarUrl },
+        });
+      } else if (existing && emailVerified && canHandOver(existing)) {
+        user = await prisma.user.update({
+          where: { id: existing.id },
+          data: { ...handOverData(), googleSub, avatarUrl: existing.avatarUrl ?? avatarUrl },
         });
       } else if (existing && emailVerified) {
         // Google has proved who owns this address, so it moves to their Google account.
@@ -240,7 +271,7 @@ const otpVerifySchema = z.object({
   code: z.string().regex(/^\d{6}$/, '6-digit code required'),
 });
 
-authRouter.post('/otp/request', async (req, res, next) => {
+authRouter.post('/otp/request', limitCodeSends, async (req, res, next) => {
   try {
     const parsed = otpRequestSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Phone required');
@@ -258,7 +289,7 @@ authRouter.post('/otp/request', async (req, res, next) => {
   }
 });
 
-authRouter.post('/otp/verify', async (req, res, next) => {
+authRouter.post('/otp/verify', limitCodeChecks, async (req, res, next) => {
   try {
     const parsed = otpVerifySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -268,9 +299,15 @@ authRouter.post('/otp/verify', async (req, res, next) => {
     const phoneE164 = parseIndianPhone(parsed.data.phone);
     await verifyPhoneOtp(phoneE164, parsed.data.code);
 
-    // Upsert user by canonical phone.
+    // Upsert user by canonical phone. Only an account that had already proved this number
+    // is signed in. On any other account the number was never proved, so it moves to the
+    // person who just proved it, and they get their own account (same rule as email).
     let isNewUser = false;
     let user = await prisma.user.findUnique({ where: { phone: phoneE164 } });
+    if (user && !user.phoneVerified) {
+      await prisma.user.update({ where: { id: user.id }, data: { phone: null } });
+      user = null;
+    }
     if (!user) {
       user = await prisma.user.create({
         data: {
@@ -282,11 +319,6 @@ authRouter.post('/otp/verify', async (req, res, next) => {
       isNewUser = true;
       // Welcome notification is sent after the user completes their profile
       // (see PATCH /me) so we greet them by their chosen name, not "Traveller".
-    } else if (!user.phoneVerified) {
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: { phoneVerified: true },
-      });
     }
 
     const token = signToken({
@@ -306,7 +338,7 @@ authRouter.post('/otp/verify', async (req, res, next) => {
 
 // ---------- Email codes (registration on the website) ----------
 
-authRouter.post('/email-otp/request', async (req, res, next) => {
+authRouter.post('/email-otp/request', limitCodeSends, async (req, res, next) => {
   try {
     const email = parseEmail(req.body?.email);
     await sendEmailOtp(email);
@@ -316,7 +348,7 @@ authRouter.post('/email-otp/request', async (req, res, next) => {
   }
 });
 
-authRouter.post('/email-otp/verify', async (req, res, next) => {
+authRouter.post('/email-otp/verify', limitCodeChecks, async (req, res, next) => {
   try {
     const email = parseEmail(req.body?.email);
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
@@ -338,7 +370,7 @@ authRouter.post('/email-otp/verify', async (req, res, next) => {
 // ---------- Organizer (host) auth ----------
 
 const organizerRegisterSchema = z.object({
-  email: z.string().email(),
+  email: emailField(),
   name: z.string().min(1).max(80),         // contact person
   businessName: z.string().min(1).max(120),
   password: z.string().min(8).max(100),
@@ -346,7 +378,7 @@ const organizerRegisterSchema = z.object({
   acceptTerms: z.literal(true, { error: 'Please accept the Host Terms to create an account' }),
 });
 
-authRouter.post('/organizer/register', async (req, res, next) => {
+authRouter.post('/organizer/register', limitSignups, async (req, res, next) => {
   try {
     const parsed = organizerRegisterSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -355,7 +387,7 @@ authRouter.post('/organizer/register', async (req, res, next) => {
     const { email, name, businessName, password } = parsed.data;
     const phone = parseIndianPhone(parsed.data.phone);
 
-    const existing = await prisma.organizer.findUnique({ where: { email } });
+    const existing = await findOrganizerByEmail(email);
     if (existing) throw conflict('An account with this email already exists');
     await assertPhoneFreeForHost(phone);
 
@@ -396,7 +428,7 @@ const phoneCheckSchema = z.object({ phone: z.string() });
 // POST /auth/phone/check: lets the app ask a host for their password instead of
 // sending an SMS. Only verified numbers count, so nobody can claim a host's
 // number by typing it in at signup.
-authRouter.post('/phone/check', async (req, res, next) => {
+authRouter.post('/phone/check', limitLogins, async (req, res, next) => {
   try {
     const parsed = phoneCheckSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Phone required');
@@ -411,7 +443,7 @@ authRouter.post('/phone/check', async (req, res, next) => {
 const hostPhoneLoginSchema = z.object({ phone: z.string(), password: z.string().min(1).max(100) });
 
 // POST /auth/organizer/phone-login: same result as email login, for the app.
-authRouter.post('/organizer/phone-login', async (req, res, next) => {
+authRouter.post('/organizer/phone-login', limitLogins, async (req, res, next) => {
   try {
     const parsed = hostPhoneLoginSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Phone and password required');
@@ -457,15 +489,15 @@ authRouter.post('/organizer/phone-login', async (req, res, next) => {
   }
 });
 
-authRouter.post('/organizer/login', async (req, res, next) => {
+authRouter.post('/organizer/login', limitLogins, async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('Email and password required');
 
     const { email, password } = parsed.data;
-    const lockKey = `host:${email.trim().toLowerCase()}`;
+    const lockKey = `host:${email}`;
     assertNotLockedOut(lockKey);
-    const organizer = await prisma.organizer.findUnique({ where: { email } });
+    const organizer = await findOrganizerByEmail(email);
     if (!(await passwordMatches(password, organizer?.passwordHash))) {
       recordLoginFailure(lockKey);
       throw unauthorized('Invalid credentials');

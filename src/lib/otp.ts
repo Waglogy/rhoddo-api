@@ -4,6 +4,8 @@ import crypto from 'crypto';
 export const OTP_TTL_SECONDS = Number(process.env.OTP_TTL_SECONDS || 300); // 5 min
 export const OTP_MAX_ATTEMPTS = 5;
 export const OTP_RESEND_COOLDOWN_SECONDS = 45;
+/** At most this many codes per phone number or email per hour. */
+export const OTP_MAX_CODES_PER_HOUR = 5;
 
 // DEV ONLY — accept ANY 6-digit code on /auth/otp/verify and skip the resend
 // cooldown, so the app can be tested before the Fast2SMS DLT sender is live

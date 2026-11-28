@@ -101,7 +101,8 @@ function formatFestivalNames(festivals: Festival[]): string {
 const firedSet = new Set<string>();
 
 async function sendToAllUsers(title: string, body: string) {
-  const users = await prisma.user.findMany({ select: { id: true } });
+  // Deleted accounts (kept only to hold their past bookings) never get notifications.
+  const users = await prisma.user.findMany({ where: { deletedAt: null }, select: { id: true } });
   for (const user of users) {
     await sendPushToUser({
       userId: user.id,
@@ -191,13 +192,15 @@ export function startFestivalCron() {
       const now = new Date();
       const { hours, minutes } = getISTTime(now);
 
+      // A 15-minute window rather than one exact minute, so a late tick or a restart at the
+      // wrong moment doesn't skip the day. Each send marks itself done, so it fires once.
       // 7:00 AM IST — morning notifications
-      if (hours === 7 && minutes === 0) {
+      if (hours === 7 && minutes < 15) {
         await sendMorningNotifications();
       }
 
       // 7:30 PM IST — eve notifications
-      if (hours === 19 && minutes === 30) {
+      if (hours === 19 && minutes >= 30 && minutes < 45) {
         await sendEveNotifications();
       }
     } catch (err) {

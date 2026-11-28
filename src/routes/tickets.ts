@@ -17,13 +17,16 @@ ticketsRouter.use(requireOrganizer);
 // Flow:
 //   1. Load ticket → booking → event → venue → organizer.
 //   2. Reject unknown code.
-//   3. Reject wrong-event scans (protects against using last year's ticket).
-//   4. Reject if the scanning organizer doesn't own the event's venue.
-//      (null organizerId = platform-owned venue, which hosts can't scan.)
+//   3. Reject if the scanning organizer doesn't own the ticket's event (null organizerId =
+//      platform-owned venue, which hosts can't scan). Checked first, so another host's
+//      ticket reveals nothing about that host's event.
+//   4. Reject wrong-event scans (protects against using last year's ticket).
 //   5. Reject cancelled/refunded bookings.
 //   6. Reject duplicate check-ins — return the original timestamp so the
 //      gate UI can show "already used at 19:42".
-//   7. Flip checkedIn + record timestamp + organizerId in one transaction.
+//   7. Flip checkedIn + record timestamp + organizerId in one database step that only
+//      succeeds if the ticket wasn't checked in yet, so two gates scanning the same
+//      ticket at the same moment can't both let someone in.
 //   8. Return a rich success payload for the scanner UI.
 //
 // The scanner UI *never* decides validity — this endpoint does. All it
@@ -40,6 +43,14 @@ type CheckinReason =
   | 'not_your_event'
   | 'cancelled_or_refunded'
   | 'already_checked_in';
+
+/** "7:12 pm", or "5 Dec, 7:12 pm" if not today: in India time, as gate staff read it. */
+function gateTime(at: Date): string {
+  const tz = 'Asia/Kolkata';
+  const day = (d: Date) => d.toLocaleDateString('en-IN', { timeZone: tz });
+  const time = at.toLocaleTimeString('en-IN', { timeZone: tz, hour: 'numeric', minute: '2-digit' });
+  return day(at) === day(new Date()) ? time : `${at.toLocaleDateString('en-IN', { timeZone: tz, day: 'numeric', month: 'short' })}, ${time}`;
+}
 
 function fail(status: number, reason: CheckinReason, message: string, extra: Record<string, unknown> = {}) {
   const err = new HttpError(status, message);
@@ -64,7 +75,9 @@ ticketsRouter.post('/checkin', async (req, res, next) => {
           include: {
             event: { include: { venue: true } },
             user: { select: { id: true, name: true, phone: true } },
-            tickets: { orderBy: { createdAt: 'asc' } },
+            // Same order as the guest list. A booking's tickets are all created at once, so
+            // they share createdAt and the id decides, or "pass 1 of 2" could change per scan.
+            tickets: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
           },
         },
       },
@@ -76,12 +89,13 @@ ticketsRouter.post('/checkin', async (req, res, next) => {
     const event = booking.event;
     const venue = event.venue;
 
-    if (event.id !== eventId) {
-      throw fail(409, 'wrong_event', `Ticket is for "${event.title}", not this event`);
+    if (!venue.organizerId || venue.organizerId !== organizerId) {
+      throw fail(403, 'not_your_event', "This ticket isn't for this event");
     }
 
-    if (!venue.organizerId || venue.organizerId !== organizerId) {
-      throw fail(403, 'not_your_event', "You don't have permission to check in this event");
+    if (event.id !== eventId) {
+      // One of this host's own other events, so naming it helps the gate.
+      throw fail(409, 'wrong_event', `Ticket is for "${event.title}", not this event`);
     }
 
     if (booking.status !== 'confirmed') {
@@ -96,32 +110,32 @@ ticketsRouter.post('/checkin', async (req, res, next) => {
     const position = booking.tickets.findIndex((t) => t.id === ticket.id) + 1;
     const outOf = booking.tickets.length;
 
-    if (ticket.checkedIn) {
-      // Duplicate — return rich info so the gate can decide whether to admit or deny.
-      const err = fail(
-        409,
-        'already_checked_in',
-        `Already checked in at ${ticket.checkedInAt?.toISOString() ?? 'earlier'}`,
-        {
-          attendeeName: booking.user?.name ?? 'Unknown',
-          tierName: ticket.tier.name,
-          ticketNumber: `${position} of ${outOf}`,
-          eventTitle: event.title,
-          originalCheckInAt: ticket.checkedInAt?.toISOString() ?? null,
-        },
-      );
-      throw err;
-    }
+    // Duplicate — return rich info so the gate can decide whether to admit or deny.
+    const alreadyUsed = (at: Date | null) =>
+      fail(409, 'already_checked_in', `Already checked in at ${at ? gateTime(at) : 'an earlier scan'}`, {
+        attendeeName: booking.user?.name ?? 'Unknown',
+        tierName: ticket.tier.name,
+        ticketNumber: `${position} of ${outOf}`,
+        eventTitle: event.title,
+        originalCheckInAt: at?.toISOString() ?? null,
+      });
 
+    if (ticket.checkedIn) throw alreadyUsed(ticket.checkedInAt);
+
+    // Only succeeds if no other scan got there first (e.g. a second gate, same moment).
     const now = new Date();
-    await prisma.ticket.update({
-      where: { id: ticket.id },
+    const won = await prisma.ticket.updateMany({
+      where: { id: ticket.id, checkedIn: false },
       data: {
         checkedIn: true,
         checkedInAt: now,
         checkedInBy: organizerId,
       },
     });
+    if (won.count === 0) {
+      const first = await prisma.ticket.findUnique({ where: { id: ticket.id }, select: { checkedInAt: true } });
+      throw alreadyUsed(first?.checkedInAt ?? null);
+    }
 
     // Transactional push to the attendee — nice receipt in their pocket.
     // Fire-and-forget; the check-in response must never block on Expo.

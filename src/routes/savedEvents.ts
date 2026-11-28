@@ -4,6 +4,7 @@ import { prisma } from '../db.js';
 import { requireUser } from '../middleware/auth.js';
 import { serializeEvent } from '../lib/serialize.js';
 import { badRequest, notFound } from '../lib/errors.js';
+import { PUBLIC_EVENT, attendeesByEvent } from '../lib/publicEvents.js';
 
 export const savedEventsRouter = Router();
 
@@ -12,9 +13,9 @@ savedEventsRouter.get('/', requireUser, async (req, res, next) => {
   try {
     const userId = req.auth!.sub;
     const saved = await prisma.savedEvent.findMany({
-      // Hide paused (unpublished) events from the wishlist too — pausing an
-      // event should remove it from every user-facing surface.
-      where: { userId, event: { published: true } },
+      // Only events the public may see (same rule as the catalogue): pausing an event or
+      // suspending its host removes it from every buyer-facing list.
+      where: { userId, event: PUBLIC_EVENT },
       include: {
         event: {
           include: { tiers: true, venue: true },
@@ -22,9 +23,10 @@ savedEventsRouter.get('/', requireUser, async (req, res, next) => {
       },
       orderBy: { createdAt: 'desc' },
     });
+    const attendees = await attendeesByEvent(saved.map((s) => s.eventId));
     res.json({
       events: saved.map((s) => ({
-        ...serializeEvent(s.event),
+        ...serializeEvent({ ...s.event, attendees: attendees.get(s.eventId) ?? 0 }),
         savedAt: s.createdAt.toISOString(),
       })),
     });
@@ -42,7 +44,7 @@ savedEventsRouter.post('/', requireUser, async (req, res, next) => {
     const parsed = saveSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest('eventId required');
 
-    const event = await prisma.event.findUnique({ where: { id: parsed.data.eventId } });
+    const event = await prisma.event.findFirst({ where: { id: parsed.data.eventId, ...PUBLIC_EVENT } });
     if (!event) throw notFound('Event not found');
 
     await prisma.savedEvent.upsert({

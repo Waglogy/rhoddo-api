@@ -19,6 +19,10 @@ FROM node:20-alpine
 
 WORKDIR /app
 
+# Turns off every development shortcut (the OTP test bypass, printing codes to the log,
+# local CORS addresses) and makes the API refuse to start without JWT_SECRET.
+ENV NODE_ENV=production
+
 COPY package*.json ./
 COPY prisma ./prisma/
 

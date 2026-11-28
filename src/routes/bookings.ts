@@ -7,8 +7,13 @@ import { serializeBooking } from '../lib/serialize.js';
 import { assertUserAcceptedTerms } from '../lib/legal.js';
 import { eventWords } from '../lib/eventWords.js';
 import { MAX_PER_BOOKING, MAX_PER_BOOKING_MESSAGE } from '../lib/bookingFlow.js';
+import { HttpError } from '../lib/errors.js';
+import { rateLimit } from '../lib/rateLimit.js';
+import { PUBLIC_EVENT } from '../lib/publicEvents.js';
 import {
   VISIBLE_BOOKING_STATUSES,
+  applyPromo,
+  assertFreePlacesLeftForPerson,
   finaliseBooking,
   holdSeats,
   notifyBookingConfirmed,
@@ -17,6 +22,9 @@ import {
 } from '../lib/bookingFlow.js';
 
 export const bookingsRouter = Router();
+
+/** Price previews per IP (on top of the per-account limit on wrong promo codes). */
+const limitPreviews = rateLimit('booking-preview', 60, 15 * 60 * 1000);
 
 const createSchema = z.object({
   eventId: z.string(),
@@ -43,6 +51,7 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
     if (sale.total > 0) throw conflict(eventWords(sale.event.category).registration ? 'This registration needs to be paid for' : 'These tickets need to be paid for');
 
     const booking = await prisma.$transaction(async (tx) => {
+      await assertFreePlacesLeftForPerson(tx, { userId, eventId: sale.event.id, qty, category: sale.event.category });
       const held = await holdSeats(tx, sale, { userId, qty, holdExpiresAt: null });
       return finaliseBooking(tx, held.id, null);
     });
@@ -56,7 +65,7 @@ bookingsRouter.post('/', requireUser, async (req, res, next) => {
 });
 
 // POST /bookings/preview — buyer-side promo preview (no commit)
-bookingsRouter.post('/preview', requireUser, async (req, res, next) => {
+bookingsRouter.post('/preview', requireUser, limitPreviews, async (req, res, next) => {
   try {
     const schema = z.object({
       eventId: z.string(),
@@ -68,11 +77,9 @@ bookingsRouter.post('/preview', requireUser, async (req, res, next) => {
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const { eventId, tierId, qty, promoCode } = parsed.data;
 
-    const tier = await prisma.ticketTier.findUnique({
-      where: { id: tierId },
-      include: { event: true },
-    });
-    if (!tier || tier.eventId !== eventId) throw notFound('Tier not found for this event');
+    // Only events people can see and book (so codes can't be tried on hidden events).
+    const tier = await prisma.ticketTier.findFirst({ where: { id: tierId, eventId, event: PUBLIC_EVENT } });
+    if (!tier) throw notFound('Tier not found for this event');
 
     const subtotal = tier.priceINR * qty;
     let discount = 0;
@@ -80,25 +87,14 @@ bookingsRouter.post('/preview', requireUser, async (req, res, next) => {
     let message: string | undefined;
 
     if (promoCode) {
-      const promo = await prisma.promoCode.findUnique({
-        where: { eventId_code: { eventId, code: promoCode.toUpperCase() } },
-      });
-      const now = new Date();
-      if (
-        !promo ||
-        !promo.active ||
-        (promo.startsAt && promo.startsAt > now) ||
-        (promo.endsAt && promo.endsAt < now) ||
-        (promo.maxRedemptions && promo.redeemedCount >= promo.maxRedemptions)
-      ) {
+      // Same check as the real sale, so the preview can never promise a different price.
+      try {
+        ({ discount } = await applyPromo({ eventId, code: promoCode, subtotal, qty, userId: req.auth!.sub }));
+        promoStatus = 'applied';
+      } catch (err) {
+        if (!(err instanceof HttpError) || err.status !== 400) throw err; // e.g. too many tries
         promoStatus = 'invalid';
         message = 'Promo not valid';
-      } else {
-        discount =
-          promo.kind === 'percent'
-            ? Math.floor((subtotal * promo.amount) / 100)
-            : Math.min(subtotal, promo.amount * qty);
-        promoStatus = 'applied';
       }
     }
 

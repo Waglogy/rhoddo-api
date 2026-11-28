@@ -2,6 +2,7 @@ import { onlySent } from '../lib/onlySent.js';
 import { assertCategoryAllowed } from '../lib/categories.js';
 import { VISIBLE_BOOKING_STATUSES } from '../lib/bookingFlow.js';
 import { RazorpayKeysRejected, checkKeys } from '../lib/razorpay.js';
+import { LATE_PAYMENT_WINDOW } from '../lib/payments.js';
 import { encryptSecret } from '../lib/secretBox.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -31,7 +32,7 @@ import {
 import {
   serializeEvent,
   serializeVenue,
-  serializeBooking,
+  serializeBookingForHost,
   toJson,
 } from '../lib/serialize.js';
 import { computeBookingFee, effectiveCommissionPercent, summariseEventFees } from '../lib/fees.js';
@@ -40,6 +41,15 @@ import { isRegistrationEvent } from '../lib/eventWords.js';
 import { isAllowedFileType, savePublicImage } from '../lib/storage.js';
 import { apiBaseFor, formFileUrls } from '../lib/formFiles.js';
 import { paymentsRouter } from './adminPayments.js';
+import { rateLimit } from '../lib/rateLimit.js';
+import {
+  assertCanSell,
+  assertDatesInOrder,
+  bookingsBlockingDeletion,
+  dateText,
+  eventSchema,
+  url,
+} from '../lib/eventInput.js';
 
 export const organizerRouter = Router();
 organizerRouter.use(requireOrganizer);
@@ -89,6 +99,33 @@ async function assertNoCheckoutsInProgress(organizerId: string) {
   }
 }
 
+/**
+ * Only one set of previous keys is kept. Changing keys again while a late payment could
+ * still arrive on an order made with the previous ones would lose the way to settle it.
+ */
+async function assertPreviousKeysNotNeeded(org: { id: string; razorpayPrevKeyId: string | null }) {
+  if (!org.razorpayPrevKeyId) return;
+  const since = new Date(Date.now() - LATE_PAYMENT_WINDOW);
+  const latest = await prisma.booking.findFirst({
+    where: {
+      razorpayKeyId: org.razorpayPrevKeyId,
+      razorpayOrderId: { not: null },
+      status: { in: ['pending', 'expired'] },
+      createdAt: { gt: since },
+      event: { venue: { organizerId: org.id } },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+  if (latest) {
+    const until = new Date(latest.createdAt.getTime() + LATE_PAYMENT_WINDOW);
+    throw conflict(
+      `You changed your Razorpay keys recently and a buyer's payment may still arrive on the old ones. ` +
+        `You can change them again after ${until.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })}.`,
+    );
+  }
+}
+
 organizerRouter.put('/payments/razorpay', async (req, res, next) => {
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
@@ -110,12 +147,16 @@ organizerRouter.put('/payments/razorpay', async (req, res, next) => {
       throw err;
     }
 
+    const switching = !!org.razorpayKeyId && keyId !== org.razorpayKeyId;
+    if (switching) await assertPreviousKeysNotNeeded(org);
     const updated = await prisma.organizer.update({
       where: { id: org.id },
       data: {
         razorpayKeyId: keyId,
         razorpayKeySecretEnc: encryptSecret(keySecret),
         razorpayKeysAddedAt: new Date(),
+        // Kept so late payments on orders made with the old keys can still be settled.
+        ...(switching && { razorpayPrevKeyId: org.razorpayKeyId, razorpayPrevKeySecretEnc: org.razorpayKeySecretEnc }),
       },
     });
     res.json({ payments: paymentsSummary(updated) });
@@ -138,9 +179,16 @@ organizerRouter.delete('/payments/razorpay', async (req, res, next) => {
     if (livePaidEvents > 0) {
       throw conflict('Unpublish your paid events before removing your keys.');
     }
+    if (org.razorpayKeyId) await assertPreviousKeysNotNeeded(org);
     const updated = await prisma.organizer.update({
       where: { id: org.id },
-      data: { razorpayKeyId: null, razorpayKeySecretEnc: null, razorpayKeysAddedAt: null },
+      data: {
+        razorpayKeyId: null,
+        razorpayKeySecretEnc: null,
+        razorpayKeysAddedAt: null,
+        // Kept so late payments on orders made with these keys can still be settled.
+        ...(org.razorpayKeyId && { razorpayPrevKeyId: org.razorpayKeyId, razorpayPrevKeySecretEnc: org.razorpayKeySecretEnc }),
+      },
     });
     res.json({ payments: paymentsSummary(updated) });
   } catch (err) {
@@ -308,8 +356,15 @@ const upload = multer({
   },
 });
 
-organizerRouter.post('/upload', upload.single('file'), async (req, res, next) => {
+// Each upload is a public link on Rhoddo's image domain, and host sign-up needs no approval,
+// so uploads are limited per host (enough to set up events) and need the Host Terms accepted.
+const hostId = (req: import('express').Request) => req.auth?.sub;
+const limitUploadsHourly = rateLimit('host-upload-hour', 30, 60 * 60 * 1000, hostId);
+const limitUploadsDaily = rateLimit('host-upload-day', 200, 24 * 60 * 60 * 1000, hostId);
+
+organizerRouter.post('/upload', limitUploadsHourly, limitUploadsDaily, upload.single('file'), async (req, res, next) => {
   try {
+    await loadApprovedOrganizer(req.auth!.sub); // suspended hosts and unaccepted terms stop here
     if (!req.file) throw badRequest('No file');
     const saved = await savePublicImage(req.file, `${req.protocol}://${req.get('host')}`, true);
     res.status(201).json(saved);
@@ -386,7 +441,7 @@ organizerRouter.get('/stats', async (req, res, next) => {
         commissionPercent: org.commissionPercent,
         status: org.status,
       },
-      recentBookings: recentBookings.map(serializeBooking),
+      recentBookings: recentBookings.map(serializeBookingForHost),
     });
   } catch (err) {
     next(err);
@@ -396,13 +451,13 @@ organizerRouter.get('/stats', async (req, res, next) => {
 // ---------- Venues (organizer-owned) ----------
 
 const venueSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1).max(150),
   kind: z.enum(['restaurant', 'resort', 'hall', 'monastery', 'outdoor']),
-  district: z.string().min(1),
-  address: z.string().min(1),
-  image: z.string().url(),
-  cover: z.string().url(),
-  blurb: z.string().min(1),
+  district: z.string().min(1).max(80),
+  address: z.string().min(1).max(300),
+  image: url(),
+  cover: url(),
+  blurb: z.string().min(1).max(2000),
 });
 
 organizerRouter.get('/venues', async (req, res, next) => {
@@ -476,11 +531,10 @@ organizerRouter.delete('/venues/:id', async (req, res, next) => {
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
     await assertVenueOwned(org.id, String(req.params.id));
-    const sold = await prisma.booking.count({
-      where: { status: { in: ['confirmed', 'pending', 'needs_refund'] }, event: { venueId: String(req.params.id) } },
-    });
-    if (sold > 0) {
-      throw conflict("This venue has events people have signed up for, so it can't be deleted.");
+    if ((await bookingsBlockingDeletion({ event: { venueId: String(req.params.id) } })) > 0) {
+      throw conflict(
+        "This venue has events with bookings or payments on record, so it can't be deleted. If a buyer started paying in the last day, try again tomorrow.",
+      );
     }
     await prisma.venue.delete({ where: { id: String(req.params.id) } });
     res.json({ ok: true });
@@ -490,45 +544,6 @@ organizerRouter.delete('/venues/:id', async (req, res, next) => {
 });
 
 // ---------- Events (scoped through venue ownership) ----------
-
-const tierInputSchema = z.object({
-  id: z.string().optional(),
-  name: z.string().min(1),
-  priceINR: z.number().int().min(0),
-  perks: z.array(z.string()).default([]),
-  capacity: z.number().int().min(1).default(100),
-  /** Youngest age allowed on the event day. Needs a date-of-birth question in the form. */
-  minAge: z.number().int().min(1).max(100).nullable().optional(),
-});
-
-const eventSchema = z.object({
-  title: z.string().min(1),
-  tagline: z.string().min(1),
-  category: z.string().min(1, 'Please choose a category'),
-  district: z.string().min(1),
-  date: z.string(),
-  endDate: z.string().optional(),
-  venueId: z.string(),
-  hostName: z.string().min(1),
-  image: z.string().url(),
-  gallery: z.array(z.string().url()).max(4, 'Add up to 4 extra photos').default([]),
-  colorHint: z.string().default('#C8402B'),
-  priceFromINR: z.number().int().min(0),
-  about: z.string().min(1),
-  tags: z.array(z.string()).default([]),
-  published: z.boolean().default(true),
-  tiers: z.array(tierInputSchema).min(1),
-  slug: z.string().max(200).optional(),
-  // The host's own terms, and printable forms. See prepareSale.
-  termsText: z.string().max(30000).default(''),
-  termsPdfUrl: z.string().url().nullable().optional(),
-  consentFormUrl: z.string().url().nullable().optional(),
-  registrationClosesAt: z
-    .string()
-    .refine((v) => !Number.isNaN(Date.parse(v)), 'Enter a valid closing date')
-    .nullable()
-    .optional(),
-});
 
 async function eventFeeSummaries(
   events: Array<{ id: string; commissionPercent: number | null }>,
@@ -628,6 +643,7 @@ organizerRouter.post('/events', async (req, res, next) => {
     const d = parsed.data;
     await assertVenueOwned(org.id, d.venueId);
     await assertCategoryAllowed(d.category);
+    assertDatesInOrder(new Date(d.date), d.endDate ? new Date(d.endDate) : null);
     const slug = d.slug ? cleanSlugInput(d.slug) : await uniqueSlugFromTitle(prisma, d.title);
     if (d.slug) await assertSlugFree(prisma, slug);
     // Every new event waits for an admin's review, so it starts as a draft.
@@ -686,13 +702,6 @@ async function assertEventOwned(organizerId: string, eventId: string) {
 
 const publishSchema = z.object({ published: z.boolean() });
 
-/** A paid event can't go live until its host can actually take the money. */
-function assertCanSell(org: { razorpayKeyId: string | null }, tiers: Array<{ priceINR: number }>) {
-  if (!org.razorpayKeyId && tiers.some((t) => t.priceINR > 0)) {
-    throw badRequest('Add your Razorpay keys in Account before publishing a paid event.');
-  }
-}
-
 organizerRouter.patch('/events/:id/publish', async (req, res, next) => {
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
@@ -733,6 +742,10 @@ organizerRouter.put('/events/:id', async (req, res, next) => {
     const d = onlySent(parsed.data, req.body);
 
     if (d.venueId) await assertVenueOwned(org.id, d.venueId);
+    assertDatesInOrder(
+      d.date !== undefined ? new Date(d.date) : current.date,
+      d.endDate !== undefined ? (d.endDate ? new Date(d.endDate) : null) : current.endDate,
+    );
 
     const category = d.category ?? current.category;
     await assertCategoryAllowed(category, current.category);
@@ -804,8 +817,10 @@ organizerRouter.delete('/events/:id', async (req, res, next) => {
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
     await assertEventOwned(org.id, String(req.params.id));
-    if ((await confirmedBookingCount(String(req.params.id))) > 0) {
-      throw conflict('People have signed up for this event, so it can\'t be deleted. Unpublish it instead.');
+    if ((await bookingsBlockingDeletion({ eventId: String(req.params.id) })) > 0) {
+      throw conflict(
+        "This event has bookings or payments on record, so it can't be deleted. Unpublish it instead. If a buyer started paying in the last day, it may become deletable tomorrow.",
+      );
     }
     await prisma.event.delete({ where: { id: String(req.params.id) } });
     res.json({ ok: true });
@@ -831,7 +846,7 @@ organizerRouter.get('/bookings', async (req, res, next) => {
     });
     // Links to form images, valid for an hour (the page is reloaded to get fresh ones).
     const fileUrls = await formFileUrls(bookings.map((b) => b.formAnswers), apiBaseFor(req));
-    res.json({ bookings: bookings.map(serializeBooking), formFileUrls: fileUrls });
+    res.json({ bookings: bookings.map(serializeBookingForHost), formFileUrls: fileUrls });
   } catch (err) {
     next(err);
   }
@@ -895,7 +910,11 @@ organizerRouter.delete('/events/:id/form', async (req, res, next) => {
 
 /** Every attendee's answers as a spreadsheet, one row per person. */
 /** Every registration as one row per person, with form answers as columns. */
-export async function registrationTable(eventId: string, apiBase: string, linkSeconds: number) {
+/**
+ * `forHost`: hosts don't get the buyer's user id (see serializeBookingForHost). The column
+ * stays, empty, so the website's column positions don't change.
+ */
+export async function registrationTable(eventId: string, apiBase: string, linkSeconds: number, forHost = false) {
   const event = await prisma.event.findUniqueOrThrow({ where: { id: eventId }, include: { form: true } });
   const bookings = await prisma.booking.findMany({
     where: { eventId, status: { in: VISIBLE_BOOKING_STATUSES } },
@@ -914,7 +933,7 @@ export async function registrationTable(eventId: string, apiBase: string, linkSe
       qty: b.qty,
       tierName: b.tier.name,
       buyerName: b.user.name,
-      buyerId: b.user.id,
+      buyerId: forHost ? '' : b.user.id,
       buyerEmail: b.contactEmail ?? b.user.email,
       buyerPhone: b.contactPhone ?? b.user.phone,
       formAnswers: b.formAnswers,
@@ -927,10 +946,13 @@ export async function registrationTable(eventId: string, apiBase: string, linkSe
 }
 
 /** Every attendee's answers as a spreadsheet, one row per person. */
-export async function formResponsesCsv(eventId: string, apiBase: string) {
+export async function formResponsesCsv(eventId: string, apiBase: string, forHost = false) {
   // Image links in the spreadsheet work for 7 days, the most R2 allows.
-  const t = await registrationTable(eventId, apiBase, 7 * 24 * 60 * 60);
-  const csv = [t.columns.map((c) => c.label), ...t.rows].map((r) => r.map(csvCellOut).join(',')).join('\r\n') + '\r\n';
+  const t = await registrationTable(eventId, apiBase, 7 * 24 * 60 * 60, forHost);
+  // Hosts' download leaves out the (empty) User ID column altogether.
+  const userIdCol = forHost ? t.columns.findIndex((c) => c.label === 'User ID') : -1;
+  const keep = (r: string[]) => (userIdCol < 0 ? r : r.filter((_, i) => i !== userIdCol));
+  const csv = [t.columns.map((c) => c.label), ...t.rows].map((r) => keep(r).map(csvCellOut).join(',')).join('\r\n') + '\r\n';
   return { csv, filename: `${t.slug}-registrations.csv` };
 }
 
@@ -945,7 +967,7 @@ organizerRouter.get('/events/:id/registrations', async (req, res, next) => {
     const org = await loadApprovedOrganizer(req.auth!.sub);
     const event = await assertEventOwned(org.id, String(req.params.id));
     // Photo links work for an hour; reloading the page gives fresh ones.
-    const { slug: _slug, ...table } = await registrationTable(event.id, apiBaseFor(req), 60 * 60);
+    const { slug: _slug, ...table } = await registrationTable(event.id, apiBaseFor(req), 60 * 60, true);
     res.setHeader('Cache-Control', 'no-store');
     res.json(table);
   } catch (err) {
@@ -957,7 +979,7 @@ organizerRouter.get('/events/:id/form-responses.csv', async (req, res, next) => 
   try {
     const org = await loadApprovedOrganizer(req.auth!.sub);
     const event = await assertEventOwned(org.id, String(req.params.id));
-    const { csv, filename } = await formResponsesCsv(event.id, apiBaseFor(req));
+    const { csv, filename } = await formResponsesCsv(event.id, apiBaseFor(req), true);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Cache-Control', 'no-store');
@@ -971,14 +993,22 @@ organizerRouter.get('/events/:id/form-responses.csv', async (req, res, next) => 
 // ---------- Promo codes ----------
 
 const promoSchema = z.object({
-  code: z.string().min(2).max(40),
+  code: z.string().trim().min(2).max(40),
   kind: z.enum(['percent', 'flat']).default('percent'),
-  amount: z.number().int().min(1),
+  amount: z.number().int().min(1).max(1_000_000),
   maxRedemptions: z.number().int().min(1).optional(),
-  startsAt: z.string().optional(),
-  endsAt: z.string().optional(),
+  startsAt: dateText('Enter a valid start date').optional(),
+  endsAt: dateText('Enter a valid end date').optional(),
   active: z.boolean().default(true),
 });
+
+/** The same rules on create and edit, checked on the promo as it will be saved. */
+function assertPromoValid(p: { kind: string; amount: number; startsAt: Date | null; endsAt: Date | null }) {
+  if (p.kind === 'percent' && p.amount > 100) throw badRequest('Percent discount cannot exceed 100');
+  if (p.startsAt && p.endsAt && p.endsAt.getTime() < p.startsAt.getTime()) {
+    throw badRequest('The promo ends before it starts');
+  }
+}
 
 organizerRouter.get('/events/:id/promos', async (req, res, next) => {
   try {
@@ -1002,9 +1032,12 @@ organizerRouter.post('/events/:id/promos', async (req, res, next) => {
     const parsed = promoSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const d = parsed.data;
-    if (d.kind === 'percent' && d.amount > 100) {
-      throw badRequest('Percent discount cannot exceed 100');
-    }
+    assertPromoValid({
+      kind: d.kind,
+      amount: d.amount,
+      startsAt: d.startsAt ? new Date(d.startsAt) : null,
+      endsAt: d.endsAt ? new Date(d.endsAt) : null,
+    });
     const promo = await prisma.promoCode.create({
       data: {
         eventId: String(req.params.id),
@@ -1036,6 +1069,13 @@ organizerRouter.put('/promos/:promoId', async (req, res, next) => {
     const parsed = promoSchema.partial().safeParse(req.body);
     if (!parsed.success) throw badRequest(parsed.error.issues[0]?.message ?? 'Invalid input');
     const d = parsed.data;
+    // Checked on the promo as it will be after this edit (editing used to skip the 100% check).
+    assertPromoValid({
+      kind: d.kind ?? promo.kind,
+      amount: d.amount ?? promo.amount,
+      startsAt: d.startsAt !== undefined ? (d.startsAt ? new Date(d.startsAt) : null) : promo.startsAt,
+      endsAt: d.endsAt !== undefined ? (d.endsAt ? new Date(d.endsAt) : null) : promo.endsAt,
+    });
 
     const updated = await prisma.promoCode.update({
       where: { id: promo.id },

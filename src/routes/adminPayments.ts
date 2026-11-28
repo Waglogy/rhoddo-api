@@ -8,7 +8,7 @@ import { Router, type Request } from 'express';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
 import { badRequest, notFound } from '../lib/errors.js';
-import { hostKeys } from '../lib/payments.js';
+import { keysForBooking } from '../lib/payments.js';
 import { fetchPayment } from '../lib/razorpay.js';
 import { getHostFeeBalance } from '../lib/hostFees.js';
 
@@ -17,6 +17,14 @@ type Scope = { where: Prisma.BookingWhereInput; organizerId: string | null };
 
 const STATUSES = ['confirmed', 'pending', 'expired', 'cancelled', 'refunded', 'needs_refund'] as const;
 const PAGE_SIZE = 50;
+const CSV_MAX_ROWS = 20000;
+
+/** A YYYY-MM-DD day from the filters, as midnight in India. 400 for anything else. */
+function istDay(value: string, name: string): Date {
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}T00:00:00+05:30`) : new Date(NaN);
+  if (Number.isNaN(d.getTime())) throw badRequest(`${name} must be a date like 2026-12-05`);
+  return d;
+}
 
 /** Filters shared by the list, the totals and the CSV. */
 function whereFrom(query: Record<string, unknown>, scope: Scope): Prisma.BookingWhereInput {
@@ -39,8 +47,8 @@ function whereFrom(query: Record<string, unknown>, scope: Scope): Prisma.Booking
   const to = str('to');
   if (from || to) {
     const range: Prisma.DateTimeFilter = {};
-    if (from) range.gte = new Date(`${from}T00:00:00+05:30`);
-    if (to) range.lt = new Date(new Date(`${to}T00:00:00+05:30`).getTime() + 24 * 60 * 60 * 1000);
+    if (from) range.gte = istDay(from, 'from');
+    if (to) range.lt = new Date(istDay(to, 'to').getTime() + 24 * 60 * 60 * 1000);
     where.createdAt = range;
   }
 
@@ -80,7 +88,12 @@ const include = {
 
 type Row = Prisma.BookingGetPayload<{ include: typeof include }>;
 
-function serialize(b: Row) {
+/**
+ * One payment row. Hosts get only the contact details the buyer gave for this booking:
+ * not the buyer's own account email or user id, which the buyer never chose to share with
+ * the host (e.g. when booking for a friend). Admins see everything.
+ */
+function serialize(b: Row, forHost: boolean) {
   return {
     id: b.id,
     orderNo: b.orderNo,
@@ -100,12 +113,11 @@ function serialize(b: Row) {
     event: { id: b.event.id, title: b.event.title },
     host: b.event.venue.organizer ? { id: b.event.venue.organizer.id, name: b.event.venue.organizer.businessName } : null,
     buyer: {
-      id: b.user.id,
       name: b.user.name,
-      // The account's own email, when the booking used a different contact email.
-      accountEmail: b.user.email,
       email: b.contactEmail ?? b.user.email,
       phone: b.contactPhone ?? b.user.phone,
+      // Admins only: the account itself, when the booking used a different contact email.
+      ...(!forHost && { id: b.user.id, accountEmail: b.user.email }),
     },
   };
 }
@@ -161,7 +173,7 @@ export function paymentsRouter(scopeFor: (req: Request) => Promise<Scope>) {
       }
 
       res.json({
-        payments: rows.map(serialize),
+        payments: rows.map((b) => serialize(b, !!scope.organizerId)),
         page,
         pageSize: PAGE_SIZE,
         count,
@@ -213,21 +225,32 @@ const csvCell = (v: unknown) => {
   router.get('/export.csv', async (req, res, next) => {
   try {
     const scope = await scopeFor(req);
-    const rows = await prisma.booking.findMany({ where: whereFrom(req.query, scope), include, orderBy: { createdAt: 'desc' }, take: 20000 });
+    const forHost = !!scope.organizerId;
+    // One extra row tells us whether the download had to stop at the limit.
+    const found = await prisma.booking.findMany({ where: whereFrom(req.query, scope), include, orderBy: { createdAt: 'desc' }, take: CSV_MAX_ROWS + 1 });
+    const cut = found.length > CSV_MAX_ROWS;
+    const rows = found.slice(0, CSV_MAX_ROWS);
+    // Hosts don't get the buyer's own account details (see serialize).
     const header = [
       'Date (IST)', 'Order', 'Status', 'Event', 'Host', 'Pass', 'Qty', 'Subtotal', 'Discount', 'Promo code',
-      'Paid', 'Rhoddo fee', 'Commission %', 'Host payout', 'User ID', 'User name', 'Account email', 'Contact email', 'Phone', 'Razorpay payment ID', 'Razorpay order ID',
+      'Paid', 'Rhoddo fee', 'Commission %', 'Host payout',
+      ...(forHost ? ['Name', 'Email', 'Phone'] : ['User ID', 'User name', 'Account email', 'Contact email', 'Phone']),
+      'Razorpay payment ID', 'Razorpay order ID',
     ];
     const lines = [header.map(csvCell).join(',')];
-    for (const b of rows.map(serialize)) {
+    for (const b of rows.map((r) => serialize(r, forHost))) {
       lines.push(
         [
           new Date(b.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
           b.orderNo, b.status, b.event.title, b.host?.name ?? 'Rhoddo', b.tierName, b.qty, b.subtotal, b.discount, b.promoCode,
-          b.total, b.platformFeeINR, b.commissionPercent, b.payoutINR, b.buyer.id, b.buyer.name, b.buyer.accountEmail, b.buyer.email, b.buyer.phone,
+          b.total, b.platformFeeINR, b.commissionPercent, b.payoutINR,
+          ...(forHost ? [b.buyer.name, b.buyer.email, b.buyer.phone] : [b.buyer.id, b.buyer.name, b.buyer.accountEmail, b.buyer.email, b.buyer.phone]),
           b.razorpayPaymentId, b.razorpayOrderId,
         ].map(csvCell).join(','),
       );
+    }
+    if (cut) {
+      lines.push(csvCell(`Only the newest ${CSV_MAX_ROWS.toLocaleString('en-IN')} rows are included. Choose a shorter date range to get the rest.`));
     }
     const day = new Date().toISOString().slice(0, 10);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -271,9 +294,9 @@ type RazorpayPaymentDetails = {
       res.json({ razorpay: null, reason: 'No Razorpay payment on this booking (free, or the checkout was not finished).' });
       return;
     }
-    const organizer = booking.event.venue.organizer;
-    if (!organizer) throw notFound('This event has no host account');
-    const p = (await fetchPayment(hostKeys(organizer), booking.razorpayPaymentId)) as unknown as RazorpayPaymentDetails;
+    if (!booking.event.venue.organizer) throw notFound('This event has no host account');
+    // The keys this payment was made with, which may be the host's previous ones.
+    const p = (await fetchPayment(await keysForBooking(booking.id), booking.razorpayPaymentId)) as unknown as RazorpayPaymentDetails;
     res.json({
       razorpay: {
         id: p.id,

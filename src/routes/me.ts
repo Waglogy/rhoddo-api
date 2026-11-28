@@ -6,7 +6,8 @@ import multer from 'multer';
 import { isAllowedFileType, savePrivateFormImage } from '../lib/storage.js';
 import { deleteUserAccount } from '../lib/accountDeletion.js';
 import { badRequest, conflict } from '../lib/errors.js';
-import { parseEmail, sendEmailOtp, verifyEmailOtp } from '../lib/emailOtp.js';
+import { canHandOver, parseEmail, sendEmailOtp, verifyEmailOtp } from '../lib/emailOtp.js';
+import { rateLimit } from '../lib/rateLimit.js';
 import { OTP_TTL_SECONDS } from '../lib/otp.js';
 import { isValidExpoPushToken, sendPushToUser } from '../lib/push.js';
 import { parsePrefs, sanitize, DEFAULT_PREFS } from '../lib/notifPrefs.js';
@@ -17,14 +18,32 @@ export const meRouter = Router();
 // Play Store mandates a web-accessible deletion flow.
 export const mePublicRouter = Router();
 
+// Per-IP limits, counted together with the sign-in code routes (same names as in auth.ts).
+const limitCodeSends = rateLimit('auth-send-code', 20, 60 * 60 * 1000);
+const limitCodeChecks = rateLimit('auth-check-code', 60, 60 * 60 * 1000);
+
+/**
+ * The account that proving this email may delete. Same rule as sign-in (lib/emailOtp.ts):
+ * only an account that had verified the email, or one whose only way in is a password (the
+ * email's owner could take it over anyway). An email merely typed in, e.g. a friend's at
+ * checkout, must not let that friend delete the account.
+ */
+async function accountOwnedByEmail(email: string) {
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, deletedAt: true, emailVerified: true, phoneVerified: true, googleSub: true },
+  });
+  if (!user || user.deletedAt) return null;
+  return user.emailVerified || canHandOver(user) ? user : null;
+}
+
 // Step 1: someone asks to delete the account with this email. We send a 6-digit code to
 // that email, so only its owner can delete it. Always answers the same, so this can't be
 // used to find out who has an account.
-mePublicRouter.post('/request-deletion', async (req, res, next) => {
+mePublicRouter.post('/request-deletion', limitCodeSends, async (req, res, next) => {
   try {
     const email = parseEmail(req.body?.email);
-    const user = await prisma.user.findUnique({ where: { email }, select: { id: true, deletedAt: true } });
-    if (user && !user.deletedAt) await sendEmailOtp(email, 'delete');
+    if (await accountOwnedByEmail(email)) await sendEmailOtp(email, 'delete');
     res.json({ ok: true, email });
   } catch (err) {
     next(err);
@@ -32,13 +51,14 @@ mePublicRouter.post('/request-deletion', async (req, res, next) => {
 });
 
 // Step 2: the code from that email confirms it. See lib/accountDeletion.ts for what is kept.
-mePublicRouter.post('/confirm-deletion', async (req, res, next) => {
+mePublicRouter.post('/confirm-deletion', limitCodeChecks, async (req, res, next) => {
   try {
     const email = parseEmail(req.body?.email);
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (!/^\d{6}$/.test(code)) throw badRequest('Enter the 6-digit code from the email');
     await verifyEmailOtp(email, code);
-    const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+    // Checked again here: a sign-in code for this email also passes verifyEmailOtp.
+    const user = await accountOwnedByEmail(email);
     if (user) await deleteUserAccount(user.id);
     res.json({ ok: true });
   } catch (err) {
@@ -110,24 +130,20 @@ const formUpload = multer({
   },
 });
 
-/** Uploads per person per hour, so nobody can fill the bucket. Resets when the API restarts. */
-const FORM_UPLOADS_PER_HOUR = 40;
-const recentFormUploads = new Map<string, number[]>();
+/**
+ * Uploads per person per hour, so nobody can fill the bucket. Uses the shared limiter: the
+ * old hand-made counter was only updated after an upload finished (so many sent at once all
+ * got through) and never forgot anyone.
+ */
+const limitFormUploads = rateLimit('form-upload', 40, 60 * 60 * 1000, (req) => req.auth?.sub);
 
-meRouter.post('/form-uploads', (req, res, next) => {
+meRouter.post('/form-uploads', limitFormUploads, (req, res, next) => {
   const userId = req.auth!.sub;
-  const hourAgo = Date.now() - 60 * 60 * 1000;
-  const recent = (recentFormUploads.get(userId) ?? []).filter((t) => t > hourAgo);
-  if (recent.length >= FORM_UPLOADS_PER_HOUR) {
-    res.status(429).json({ error: 'Too many uploads. Try again in a while.' });
-    return;
-  }
   formUpload.single('file')(req, res, async (err?: unknown) => {
     try {
       if (err) throw err;
       if (!req.file) throw badRequest('No file received');
       const key = await savePrivateFormImage(userId, req.file, true);
-      recentFormUploads.set(userId, [...recent, Date.now()]);
       res.status(201).json({ key });
     } catch (e) {
       next(e);

@@ -25,6 +25,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { badRequest } from './errors.js';
+import { JWT_SECRET } from './jwt.js';
 
 const env = (name: string) => process.env[name]?.trim().replace(/^["']|["']$/g, '') || '';
 
@@ -175,9 +176,8 @@ export async function privateFormImageExists(key: string): Promise<boolean> {
   return fs.existsSync(path.join(LOCAL_PRIVATE_DIR, key));
 }
 
-const signingSecret = () => process.env.JWT_SECRET || 'dev-secret';
 const sign = (key: string, exp: number) =>
-  createHmac('sha256', signingSecret()).update(`private-file:${key}:${exp}`).digest('hex');
+  createHmac('sha256', JWT_SECRET).update(`private-file:${key}:${exp}`).digest('hex');
 
 /**
  * A link to a private form image that stops working after `seconds` (R2 allows at most 7 days).
