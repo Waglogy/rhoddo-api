@@ -89,6 +89,9 @@ jobs:
           echo "JWT_EXPIRES=${{ secrets.JWT_EXPIRES }}" >> /tmp/rhoddo.env
           echo "CORS_ORIGIN=${{ secrets.CORS_ORIGIN }}" >> /tmp/rhoddo.env
           echo "PAYMENT_KEYS_SECRET=${{ secrets.PAYMENT_KEYS_SECRET }}" >> /tmp/rhoddo.env
+          # Shared with rhoddo-web (same value in both repos' secrets): lets the website pass its
+          # visitors' IPs, so rate limits count each visitor. See src/lib/clientIp.ts
+          echo "WEB_PROXY_KEY=${{ secrets.WEB_PROXY_KEY }}" >> /tmp/rhoddo.env
           echo "FAST2SMS_API_KEY=${{ secrets.FAST2SMS_API_KEY }}" >> /tmp/rhoddo.env
           echo "FAST2SMS_SENDER_ID=${{ secrets.FAST2SMS_SENDER_ID }}" >> /tmp/rhoddo.env
           echo "FAST2SMS_DLT_TEMPLATE_ID=${{ secrets.FAST2SMS_DLT_TEMPLATE_ID }}" >> /tmp/rhoddo.env
